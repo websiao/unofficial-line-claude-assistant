@@ -121,6 +121,13 @@ say "LINE 狀態：${state}"
 case "$state" in
   *'"signedIn":true'*)
     say "LINE 已登入。用 node scripts/agent.mjs 操作（chats／history／send／watch），規則見 CLAUDE.md。"
+    # The user's own background job (e.g. a message logger), kept outside the repo because it may name chats.
+    # Run only a private file of ours, and only once: a resumed VM may already have it running.
+    auto="${HOME}/.line-assistant/autostart.sh"
+    if [ -f "$auto" ] && [ ! -L "$auto" ] && [ "$(stat -c %u "$auto")" = "$(id -u)" ] && [ "$(stat -c %a "$auto")" = 700 ]; then
+      if pgrep -f "$auto" >/dev/null 2>&1; then say "自動啟動的背景程式已在執行（${auto}）。"
+      else setsid nohup sh "$auto" >/dev/null 2>&1 & say "已啟動背景程式（${auto}）。"; fi
+    fi
     ;;
   *'"loggingIn":true'*)
     say "服務正在進行 QR 登入（上一個 login 還沒結束），約 3 分鐘後再用 node scripts/agent.mjs status 查。"
