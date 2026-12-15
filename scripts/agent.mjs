@@ -5,11 +5,13 @@
 //
 //   node scripts/agent.mjs chats [關鍵字]              列出聊天室（id、種類、未讀、名稱），依最近活動排序
 //   node scripts/agent.mjs history <chatId> [筆數]     讀最近的訊息（預設 20、最多 100），舊到新
-//   node scripts/agent.mjs send <chatId> --file <草稿檔> [--reply <messageId>] --preview
+//   node scripts/agent.mjs send <chatId> --file <草稿檔> [--reply <messageId>] [--mention <成員 id>] --preview
 //                                                     發送前的預覽：聊天室、種類、被回覆的訊息與草稿全文，外加確認碼；不送出、不刪檔
-//   node scripts/agent.mjs send <chatId> --file <草稿檔> [--reply <messageId>] --confirm <確認碼>
+//   node scripts/agent.mjs send <chatId> --file <草稿檔> [--reply <messageId>] [--mention <成員 id>] --confirm <確認碼>
 //                                                     發送：聊天室、回覆對象與全文必須和產生確認碼的預覽完全相同，否則拒絕。
 //                                                     草稿檔內容原樣送出（只去掉結尾一個換行），不經命令列，shell 不會展開草稿內容
+//   node scripts/agent.mjs batch --file <名單檔> --preview  同一範本多個聊天室：編號預覽與確認碼；不送出
+//   node scripts/agent.mjs batch --confirm <確認碼> [--only 1-15] [--skip 7]  送出使用者指定的編號，每則間隔 10～20 秒
 //   node scripts/agent.mjs watch [--important]         持續輸出別人傳來的新訊息，一則一行；--important 只輸出私訊、@ 自己與 @全體
 //   node scripts/agent.mjs status                      LINE 是否已登入、帳號名稱、聊天室數
 //   node scripts/agent.mjs login <qr.png>              QR 登入：把 QR code 存成圖片（給手機掃），有 PIN 時印出，登入完成後結束
@@ -220,21 +222,23 @@ function privateConfirmDir() {
   }
   return confirmDir;
 }
-const contentOf = (chatId, replyTo, text) => JSON.stringify([chatId, replyTo ?? null, text]);
-function issueConfirm(chatId, replyTo, text) {
+const BATCH_MAX = 20;
+const BATCH_GAP_MS = 10_000; // 10–20 s between messages of a batch
+const contentOf = (chatId, replyTo, text, mention) => JSON.stringify([chatId, replyTo ?? null, text, mention ?? null]);
+function issueConfirm(chatId, replyTo, text, mention) {
   const secret = randomBytes(32).toString("hex");
-  const code = createHmac("sha256", secret).update(contentOf(chatId, replyTo, text)).digest("hex").slice(0, 16);
+  const code = createHmac("sha256", secret).update(contentOf(chatId, replyTo, text, mention)).digest("hex").slice(0, 16);
   writeFileSync(join(privateConfirmDir(), code), secret, { mode: 0o600, flag: "wx" });
   return code;
 }
 /** True only for a code a preview issued for exactly this content; the code is used up either way. */
-function redeemConfirm(code, chatId, replyTo, text) {
+function redeemConfirm(code, chatId, replyTo, text, mention) {
   if (!/^[0-9a-f]{16}$/.test(code)) return false;
   const file = join(privateConfirmDir(), code);
   let secret;
   try { secret = readFileSync(file, "utf8"); } catch { return false; }
   try { unlinkSync(file); } catch {}
-  return createHmac("sha256", secret).update(contentOf(chatId, replyTo, text)).digest("hex").slice(0, 16) === code;
+  return createHmac("sha256", secret).update(contentOf(chatId, replyTo, text, mention)).digest("hex").slice(0, 16) === code;
 }
 
 /** Reads a draft that must be our own private file in the temp folder; with `consume`, deletes it after reading. */
@@ -253,6 +257,48 @@ function readDraft(draft, { consume }) {
   if (consume) { try { unlinkSync(real); } catch {} }
   if (!text.trim()) fail("草稿檔是空的。");
   return text;
+}
+
+/**
+ * The one member a draft tags: someone who spoke in this chat's last 100 messages (the service tags only those),
+ * and the draft must hold "@" + the name LINE shows for them there. Fails (nothing sent) otherwise.
+ */
+async function resolveMention(conn, chatId, userId, text) {
+  const id = requestId();
+  const waiting = conn.until(Object.assign((frame) => frame.type === "history" && frame.requestId === id, { requestId: id }), 60_000);
+  conn.send({ type: "history:fetch", requestId: id, chatId, limit: 100 });
+  const spoke = (await waiting).messages.filter((message) => message.senderId === userId && message.senderName).at(-1);
+  if (!spoke) return { error: `要 tag 的成員 ${userId} 在這個聊天室最近 100 則裡沒有發過言，無法 tag。` };
+  const name = spoke.senderName;
+  const start = text.indexOf(`@${name}`);
+  if (start < 0) return { error: `草稿裡要有「@${name}」（和 LINE 顯示的名稱一模一樣），才能 tag 這位成員。` };
+  return { userId, name, start, end: start + 1 + name.length };
+}
+
+/**
+ * Sends one text and reports { sent: true | false | "unknown", ... }. A send the service refused is certainly not sent;
+ * one it lost track of is looked for among the latest messages before anyone thinks of sending it again.
+ */
+async function deliver(conn, chatId, text, replyTo, mentions, chat) {
+  const result = { chatId, chat, ...(replyTo ? { replyTo } : {}), ...(mentions ? { mention: mentions[0].userId } : {}), text };
+  const id = requestId();
+  const waiting = conn.until(Object.assign((frame) => frame.type === "sent" && frame.requestId === id, { requestId: id }), 30_000);
+  waiting.catch(() => {});
+  try { conn.send({ type: "message:send", requestId: id, chatId, text, ...(replyTo ? { replyTo } : {}), ...(mentions ? { mentions } : {}) }); } catch (error) {
+    return { sent: false, ...result, error: error.message, note: "與服務的連線在送出前就中斷，訊息沒有送出。告訴使用者，稍後從預覽重來" };
+  }
+  const startedAt = Date.now();
+  const deadline = startedAt + 100_000; // checking for the message ends within 100 s of sending it
+  let sent;
+  try { sent = await waiting; } catch (error) {
+    if (["INVALID_REQUEST", "UNKNOWN_CHAT", "RATE_LIMITED", "UPLOAD_EXPIRED"].includes(error.code)) {
+      return { sent: false, ...result, error: error.message, note: "服務在送出前就拒絕了，訊息沒有送出。告訴使用者原因" };
+    }
+    const found = await findSent(conn, chatId, text, startedAt, deadline);
+    if (found) return { sent: true, ...result, messageId: found.messageId, note: `${error.message} 但已在最近訊息中確認送出` };
+    return { sent: "unknown", ...result, error: error.message, note: "最近訊息裡沒找到這則：可能沒送出，也可能還在途中。不要自行重送；告訴使用者，由他決定" };
+  }
+  return { sent: true, ...result, messageId: sent.messageId };
 }
 
 /** Splits `--name value` options (and bare `--flag`s) from positional arguments. */
@@ -282,8 +328,8 @@ function requireChat(state, chatId) {
 }
 
 const [command, ...args] = process.argv.slice(2);
-if (!["chats", "history", "send", "watch", "status", "login"].includes(command)) {
-  console.error("用法：node scripts/agent.mjs chats [關鍵字] | history <chatId> [筆數] | send <chatId> --file <草稿檔> [--reply <messageId>] (--preview | --confirm <確認碼>) | watch [--important] | status | login <qr.png>");
+if (!["chats", "history", "send", "batch", "watch", "status", "login"].includes(command)) {
+  console.error("用法：node scripts/agent.mjs chats [關鍵字] | history <chatId> [筆數] | send <chatId> --file <草稿檔> [--reply <messageId>] [--mention <成員 id>] (--preview | --confirm <確認碼>) | batch --file <名單檔> --preview | batch --confirm <確認碼> [--only 1-15] [--skip 7] | watch [--important] | status | login <qr.png>");
   process.exit(2);
 }
 
@@ -358,12 +404,13 @@ try {
     const me = await myIdIn(connection, chatId);
     for (const message of page.messages) console.log(JSON.stringify(messageLine(message, name, me)));
   } else if (command === "send") {
-    const { options, positional } = parseOptions(args, ["--file", "--reply", "--confirm"], ["--preview"]);
+    const { options, positional } = parseOptions(args, ["--file", "--reply", "--mention", "--confirm"], ["--preview"]);
     const [chatId, ...extra] = positional;
     const replyTo = options.reply;
+    const mentionId = options.mention;
     // The text comes only from a file, never from the command line, so no shell ever parses the draft.
     if (!chatId || extra.length || !options.file || (options.preview ? options.confirm : !options.confirm)) {
-      fail("用法：send <chatId> --file <草稿檔> [--reply <messageId>] --preview，使用者確認後再用 --confirm <確認碼> 送出。");
+      fail("用法：send <chatId> --file <草稿檔> [--reply <messageId>] [--mention <成員 id>] --preview，使用者確認後再用 --confirm <確認碼> 送出。");
     }
     if (options.preview) {
       const text = readDraft(options.file, { consume: false });
@@ -378,15 +425,22 @@ try {
         if (!found) fail(`在這個聊天室最近 100 則裡找不到要回覆的訊息 ${replyTo}。`);
         replied = { messageId: replyTo, from: found.senderName, text: found.text?.slice(0, 80) ?? found.contentType };
       }
+      let mention;
+      if (mentionId) {
+        if (kindOf.get(chatId) === "user") fail("一對一聊天不能 tag。");
+        mention = await resolveMention(connection, chatId, mentionId, text);
+        if (mention.error) fail(mention.error);
+      }
       console.log(JSON.stringify({
         preview: true, chat: nameOf(state, chatId), kind: kindOf.get(chatId), chatId,
-        ...(replied ? { replyTo: replied } : {}), text, confirm: issueConfirm(chatId, replyTo, text),
-        note: "把 chat、kind、replyTo 與 text 原樣給使用者確認；確認後用同樣的參數加 --confirm <confirm> 送出（不要加 --preview）",
+        ...(replied ? { replyTo: replied } : {}), ...(mention ? { mention: { userId: mention.userId, name: mention.name } } : {}),
+        text, confirm: issueConfirm(chatId, replyTo, text, mentionId),
+        note: "把 chat、kind、replyTo、mention 與 text 原樣給使用者確認；確認後用同樣的參數加 --confirm <confirm> 送出（不要加 --preview）",
       }));
     } else {
       requireChat(state, chatId); // before using up the draft and code, so an unknown chat can be retried as is
       const text = readDraft(options.file, { consume: true });
-      if (!redeemConfirm(options.confirm, chatId, replyTo, text)) fail("確認碼無效：已經用過，或聊天室、回覆對象、草稿內容和預覽時不同。草稿檔已刪除，重新寫草稿並 --preview 給使用者確認。");
+      if (!redeemConfirm(options.confirm, chatId, replyTo, text, mentionId)) fail("確認碼無效：已經用過，或聊天室、回覆對象、tag 對象、草稿內容和預覽時不同。草稿檔已刪除，重新寫草稿並 --preview 給使用者確認。");
       if (replyTo) {
         // The service replies only to messages it holds in memory, and a restart (VM resume) empties it: show it the chat again.
         const id = requestId();
@@ -402,34 +456,96 @@ try {
           process.exit(1);
         }
       }
-      const id = requestId();
-      const waiting = connection.until(Object.assign((frame) => frame.type === "sent" && frame.requestId === id, { requestId: id }), 30_000);
-      waiting.catch(() => {});
-      try { connection.send({ type: "message:send", requestId: id, chatId, text, ...(replyTo ? { replyTo } : {}) }); } catch (error) {
-        console.log(JSON.stringify({ sent: false, chatId, chat: nameOf(state, chatId), ...(replyTo ? { replyTo } : {}), text, error: error.message, note: "與服務的連線在送出前就中斷，訊息沒有送出。告訴使用者，稍後從預覽重來" }));
-        process.exit(1);
-      }
-      const startedAt = Date.now();
-      const deadline = startedAt + 100_000; // checking for the message ends within 100 s of sending it
-      const result = { chatId, chat: nameOf(state, chatId), ...(replyTo ? { replyTo } : {}), text };
-      let sent;
-      try { sent = await waiting; } catch (error) {
-        // Refused before anything went to LINE: certainly not sent.
-        if (["INVALID_REQUEST", "UNKNOWN_CHAT", "RATE_LIMITED", "UPLOAD_EXPIRED"].includes(error.code)) {
-          console.log(JSON.stringify({ sent: false, ...result, error: error.message, note: "服務在送出前就拒絕了，訊息沒有送出。告訴使用者原因" }));
+      let mentions;
+      if (mentionId) {
+        // Read the chat again: the service tags only members it has seen speak, and a restart empties its memory.
+        let mention;
+        try { mention = await resolveMention(connection, chatId, mentionId, text); } catch (error) { mention = { error: error.message }; }
+        if (mention.error) {
+          console.log(JSON.stringify({ sent: false, chatId, chat: nameOf(state, chatId), mention: mentionId, text, error: mention.error, note: "送出前無法確認 tag 對象，沒有送出。告訴使用者，稍後從預覽重來" }));
           process.exit(1);
         }
-        // The service keeps sending after we stop waiting, and LINE may have taken a message the service reports as failed:
-        // look for it before anyone thinks of sending it again.
-        const found = await findSent(connection, chatId, text, startedAt, deadline);
-        if (found) {
-          console.log(JSON.stringify({ sent: true, ...result, messageId: found.messageId, note: `${error.message} 但已在最近訊息中確認送出` }));
-          process.exit(0);
-        }
-        console.log(JSON.stringify({ sent: "unknown", ...result, error: error.message, note: "最近訊息裡沒找到這則：可能沒送出，也可能還在途中。不要自行重送；告訴使用者，由他決定" }));
-        process.exit(1);
+        mentions = [{ userId: mention.userId, start: mention.start, end: mention.end }];
       }
-      console.log(JSON.stringify({ sent: true, ...result, messageId: sent.messageId }));
+      const outcome = await deliver(connection, chatId, text, replyTo, mentions, nameOf(state, chatId));
+      console.log(JSON.stringify(outcome));
+      process.exit(outcome.sent === true ? 0 : 1);
+    }
+  } else if (command === "batch") {
+    // Many chats, one template: a numbered preview, then the user picks which numbers go out.
+    const { options, positional } = parseOptions(args, ["--file", "--confirm", "--only", "--skip"], ["--preview"]);
+    if (positional.length || (options.preview ? !options.file || options.confirm : !options.confirm)) {
+      fail("用法：batch --file <名單檔> --preview，使用者確認編號後 batch --confirm <確認碼> [--only 1-15] [--skip 7,9]。");
+    }
+    if (options.preview) {
+      let plan;
+      try { plan = JSON.parse(readDraft(options.file, { consume: true })); } catch (error) { fail(`名單檔不是有效的 JSON：${error.message}`); }
+      const { template, tag, targets, skipPrefix } = plan ?? {};
+      if (skipPrefix !== undefined && (typeof skipPrefix !== "string" || !skipPrefix)) fail("skipPrefix 要是非空字串。");
+      if (typeof template !== "string" || !template.trim() || !Array.isArray(targets) || targets.length === 0) fail("名單檔要有 template（文字）與 targets（陣列）。");
+      if (targets.length > BATCH_MAX) fail(`一批最多 ${BATCH_MAX} 個聊天室，請分批。`);
+      const items = [];
+      for (const [index, target] of targets.entries()) {
+        const { chatId, full = "", given = "", title = "" } = target ?? {};
+        const n = index + 1;
+        if (typeof chatId !== "string" || !state.channels.some((channel) => channel.channelId === chatId)) { items.push({ n, chatId, error: "找不到這個聊天室" }); continue; }
+        let text = template.replaceAll("{名字}", given).replaceAll("{全名}", full).replaceAll("{職稱}", title).replace(/\r?\n$/, "");
+        let mention;
+        let tagNote;
+        if (tag && kindOf.get(chatId) !== "user") {
+          // The member to tag: someone else who spoke recently (not the user's own team, named by skipPrefix), preferring the one whose name holds the target's.
+          const id = requestId();
+          const waiting = connection.until(Object.assign((frame) => frame.type === "history" && frame.requestId === id, { requestId: id }), 60_000);
+          connection.send({ type: "history:fetch", requestId: id, chatId, limit: 100 });
+          const me = state.profile?.userId;
+          const speakers = new Map();
+          for (const message of (await waiting).messages) {
+            if (message.senderId && message.senderId !== me && message.senderName && !(skipPrefix && message.senderName.startsWith(skipPrefix))) speakers.set(message.senderId, message.senderName);
+          }
+          const named = [...speakers].filter(([, name]) => full && name.includes(full));
+          const pick = named.length === 1 ? named[0] : speakers.size === 1 ? [...speakers][0] : undefined;
+          if (pick) { mention = { userId: pick[0], name: pick[1] }; text = `@${pick[1]} ${text}`; }
+          else tagNote = speakers.size === 0 ? "最近沒有醫事人員發言，無法 tag" : `有 ${speakers.size} 位可能的對象，無法確定要 tag 誰`;
+        }
+        if (text.length > config.limits.textMaxLength) { items.push({ n, chatId, chat: nameOf(state, chatId), error: "訊息太長" }); continue; }
+        items.push({ n, chatId, chat: nameOf(state, chatId), kind: kindOf.get(chatId), ...(mention ? { mention } : {}), ...(tagNote ? { tagNote } : {}), text });
+      }
+      const code = randomBytes(8).toString("hex");
+      writeFileSync(join(privateConfirmDir(), `batch-${code}`), JSON.stringify(items.filter((item) => !item.error)), { mode: 0o600, flag: "wx" });
+      for (const item of items) console.log(JSON.stringify(item));
+      console.log(JSON.stringify({ preview: true, items: items.length, ready: items.filter((item) => !item.error).length, confirm: code, note: "把每一則的 n、chat、mention／tagNote、text 原樣給使用者看；使用者明確指定要送的編號後用 --confirm <confirm> [--only …] [--skip …] 送出" }));
+    } else {
+      if (!/^[0-9a-f]{16}$/.test(options.confirm)) fail("確認碼格式不對。");
+      const file = join(privateConfirmDir(), `batch-${options.confirm}`);
+      let items;
+      try { items = JSON.parse(readFileSync(file, "utf8")); } catch { fail("確認碼無效或已經用過：重新 batch --preview 給使用者確認。"); }
+      try { unlinkSync(file); } catch {}
+      const numbers = (spec) => new Set(String(spec).split(/[,，、\s]+/).filter(Boolean).flatMap((part) => {
+        const range = /^(\d+)(?:-(\d+))?$/.exec(part);
+        if (!range) fail(`看不懂編號「${part}」。`);
+        const from = Number(range[1]), to = Number(range[2] ?? range[1]);
+        return Array.from({ length: Math.max(0, to - from + 1) }, (_, offset) => from + offset);
+      }));
+      const only = options.only ? numbers(options.only) : undefined;
+      const skip = options.skip ? numbers(options.skip) : new Set();
+      const chosen = items.filter((item) => (!only || only.has(item.n)) && !skip.has(item.n));
+      if (chosen.length === 0) fail("沒有選到任何一則。");
+      for (const [index, item] of chosen.entries()) {
+        if (index > 0) await sleep(BATCH_GAP_MS + Math.floor(Math.random() * BATCH_GAP_MS)); // paced, so LINE does not see a burst
+        let mentions;
+        if (item.mention) {
+          let mention;
+          try { mention = await resolveMention(connection, item.chatId, item.mention.userId, item.text); } catch (error) { mention = { error: error.message }; }
+          if (mention.error) { console.log(JSON.stringify({ n: item.n, sent: false, chat: item.chat, text: item.text, error: mention.error, note: "送出前無法確認 tag 對象，這則沒有送出" })); continue; }
+          mentions = [{ userId: mention.userId, start: mention.start, end: mention.end }];
+        }
+        const outcome = await deliver(connection, item.chatId, item.text, undefined, mentions, item.chat);
+        console.log(JSON.stringify({ n: item.n, ...outcome }));
+        if (outcome.sent === "unknown") {
+          console.log(JSON.stringify({ stopped: true, remaining: chosen.slice(index + 1).map((rest) => rest.n), note: "有一則不確定是否送出，其餘先停下、沒有送出；告訴使用者，由他決定" }));
+          process.exit(1);
+        }
+      }
     }
   } else if (command === "watch") {
     // Runs until stopped: when the service restarts (update, VM resume) it reconnects by itself.
