@@ -1,0 +1,40 @@
+# 心得歸檔（scripts/archive）
+
+把合作群組裡對方分享的心得、評分與照片整理成：
+
+```
+<根資料夾>/<產品>/<人名>/line_oa_chat_YYMMDD_HHMMSS_group_N.jpg
+<根資料夾>/<產品>/<產品>-心得名單（Google 試算表：體驗產品／心得截稿日／N位；姓名、心得、評分、備註）
+```
+
+程式只讀 LINE（`agent.mjs chats／history／media／watch`），不發訊息；上傳由 Claude 用 Google Drive／Sheets 連接器做。
+
+## 設定（不進 repo）
+
+`~/.line-assistant/config.json`（權限 600）。裡面是使用者自己的聊天室與團隊資訊，**不要 commit**：
+
+| 欄位 | 用途 |
+|---|---|
+| `teamPrefix` | 自己團隊成員顯示名稱的開頭；這些人的訊息不算心得，產品公告以他們的訊息為準 |
+| `chatKeyword` | 合作群組名稱都含有的字 |
+| `skipBrackets` | 不是產品名的【…】開頭（活動名稱等） |
+| `marketingChats`／`marketingLog` | 每日摘要要記錄的聊天室 id 與記錄檔（預設 `/tmp/line-mkt.jsonl`） |
+| `driveRoot` | 上傳的 Drive 根資料夾 id |
+| `rosterTitle` | 報名名單檔名都含有的字 |
+| `remindTemplate` | 未交提醒範本，`{產品}` 換成產品名，其餘同 `batch` |
+| `captureDays` | 背景記錄保留天數（預設 45） |
+
+同一個資料夾還有 `rosters.json`（各產品報名名單：只存專科別與姓名，不存地址電話）、`drive-map.json`（Drive id、已上傳的人、試算表列號）。`state.mjs backup` 把這三個檔包成一份備份給使用者的 Drive；雲端主機換新時 `state.mjs restore` 還原，備份內含檢查碼，抄錯會拒絕。
+
+## 指令
+
+| 指令 | 用途 |
+|---|---|
+| `node scripts/archive/capture.mjs` | 背景記錄（由 `~/.line-assistant/autostart.sh` 啟動）：合作群組的訊息與對方的照片存到 `/tmp/line-capture`，行銷聊天室存到 `marketingLog` |
+| `node scripts/archive/collect.mjs [--days N] [chatId...]` | 找出新心得存到 `/tmp/line-archive`（歷史訊息加背景記錄） |
+| `node scripts/archive/drive-plan.mjs plan <stage>` | 上傳計畫；照片與試算表 CSV 複製到 stage（Drive 連接器只收 session scratchpad 裡的檔案參照）。沒有報名名單的產品與「未分類」列在 `waiting`，使用者確認後 `allow <產品>` 或 `hold <dir>` |
+| `drive-plan.mjs done｜hold｜allow｜set-folder｜set-person｜set-sheet｜roster-add｜rosters` | 記錄上傳結果與名單 |
+| `node scripts/archive/remind.mjs <產品>` | 未交名單寫成群發計畫 `/tmp/line-batch.json`，之後照 CLAUDE.md 群發流程預覽、等使用者確認編號 |
+| `node scripts/archive/state.mjs backup <stage>｜saved <id>｜restore <file>｜autostart` | 設定備份與還原、重建 autostart.sh |
+
+已有的試算表只寫新的列：計畫的 CSV 只含第 2 列（N位）與新列，Claude 把它建成暫存試算表、複製分頁進目標試算表，用 `copyPaste`（`PASTE_VALUES`）貼 `pasteRows` 那幾列，再刪暫存分頁與檔案。心得文字不經過 Claude 重打。

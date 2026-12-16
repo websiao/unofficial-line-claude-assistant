@@ -28,6 +28,7 @@
 | `scripts/agent.mjs` | 給 Claude 用的命令列介面（`status｜chats｜history｜send｜watch｜login`，一行一筆 JSON）；經正在執行的服務的 WS 操作，不直接讀寫 session。發送須先 `--preview` 取得確認碼再 `--confirm`，出錯時自行查證是否已送出；`watch --important` 只輸出重要訊息、斷線自動重連；login 結束即刪 QR 圖 |
 | `.claude/settings.json` / `scripts/cloud-start.sh` | `permissions.deny` 擋 Claude 讀登入資料與印環境變數（第二道防線，主規則在 CLAUDE.md）；Claude Code 雲端 session 的 SessionStart hook：只在 `CLAUDE_CODE_REMOTE=true` 時安裝、建置、還原登入（`LINE_SESSION_B64`）、啟動服務並探測能否連到 LINE；本機什麼都不做 |
 | `scripts/update.mjs` | 更新到 fork 上的新版：`check` 列出新 commit 與會改變 Claude 規則／權限／執行程式的檔案；`apply <commit>` 只快轉到使用者確認過的 commit，雲端接著重跑 hook |
+| `scripts/archive/*.mjs` | 心得歸檔（[docs/archive.md](docs/archive.md)）：只經 `scripts/agent.mjs` 的 `chats｜history｜media｜watch` 讀 LINE，不發訊息、不送已讀；`remind.mjs` 只寫群發計畫檔，送出仍走 `batch` 預覽與確認。聊天室、團隊與人名只放在 `~/.line-assistant/config.json` 等 repo 外的檔案（權限 600），程式碼與測試不得寫入真實資料；`test/archive.test.mjs` 以假資料測心得判斷、上傳計畫與備份還原 |
 | `src/net/proxy.ts` | 偵測到 `HTTPS_PROXY`／`HTTP_PROXY` 時讓 LINE 連線與服務自己的請求經代理（雲端出口代理） |
 | `docs/` | 雲端使用說明（`cloud.md`）與三語技術參考（`reference*.md`） |
 | `SECURITY.md` / `.github/SECURITY.md` | 安全政策（英文）／GitHub 偵測用指標檔 |
