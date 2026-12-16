@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { HOME, REPO, readJson, writeJson } from "./lib.mjs";
 
-const files = { config: "config.json", rosters: "rosters.json", map: "drive-map.json" };
+const files = { config: "config.json", rosters: "rosters.json", map: "drive-map.json", last: "collect-last.json" };
 const sum = (body) => createHash("sha256").update(JSON.stringify(body)).digest("hex").slice(0, 16);
 const [cmd, arg] = process.argv.slice(2);
 const fail = (msg) => { console.log(JSON.stringify({ ok: false, error: msg })); process.exit(1); };

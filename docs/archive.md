@@ -31,7 +31,7 @@
 | 指令 | 用途 |
 |---|---|
 | `node scripts/archive/capture.mjs` | 背景記錄（由 `~/.line-assistant/autostart.sh` 啟動）：合作群組的訊息與對方的照片存到 `/tmp/line-capture`，行銷聊天室存到 `marketingLog` |
-| `node scripts/archive/collect.mjs [--days N] [chatId...]` | 找出新心得存到 `/tmp/line-archive`（歷史訊息加背景記錄） |
+| `node scripts/archive/collect.mjs [--days N] [chatId...]` | 找出新心得存到 `/tmp/line-archive`（歷史訊息加背景記錄）。不指定聊天室時，從上次完整掃描的前一天掃起（至少 N 天、最多 14 天：LINE 只給這個裝置約兩週內的訊息），漏跑一天也不會出現空窗 |
 | `node scripts/archive/drive-plan.mjs plan <stage>` | 上傳計畫；照片與試算表 CSV 複製到 stage（Drive 連接器只收 session scratchpad 裡的檔案參照）。沒有報名名單的產品與「未分類」列在 `waiting`，使用者確認後 `allow <產品>` 或 `hold <dir>` |
 | `drive-plan.mjs done｜hold｜allow｜set-folder｜set-person｜set-sheet｜roster-add｜rosters` | 記錄上傳結果與名單 |
 | `node scripts/archive/remind.mjs <產品>` | 未交名單寫成群發計畫 `/tmp/line-batch.json`，之後照 CLAUDE.md 群發流程預覽、等使用者確認編號 |

@@ -2,14 +2,15 @@
 //
 //   node scripts/archive/collect.mjs [--days N] [chatId...]
 //
-// With no chat ids: every chat whose name contains config.chatKeyword and was active in the last N days (default 2),
+// With no chat ids: every chat whose name contains config.chatKeyword and was active since a day before the last
+// successful run (at least N days, default 2; at most 14, about as far back as LINE keeps history for this device),
 // plus every chat the background capture recorded in that time. Messages come from `agent.mjs history` merged with
 // the capture ($CAPTURE_DIR/<chatId>.jsonl), so reviews pushed out of LINE's short history are still found; photos
 // the capture already saved are used as they are. Prints one JSON line per new post, then a summary line.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { CAPTURE, REPO, STORE, config, readJson, reviewTools, rosters } from "./lib.mjs";
+import { CAPTURE, HOME, REPO, STORE, config, readJson, reviewTools, rosters, writeJson } from "./lib.mjs";
 
 const args = process.argv.slice(2);
 const days = args[0] === "--days" ? Number(args.splice(0, 2)[1]) : 2;
@@ -17,7 +18,11 @@ const cfg = config();
 if (!cfg.chatKeyword && !args.length) { console.error("config.chatKeyword is not set (see docs/archive.md)"); process.exit(2); }
 const agent = (...a) => execFileSync("node", [path.join(REPO, "scripts/agent.mjs"), ...a], { cwd: REPO, encoding: "utf8", maxBuffer: 64 << 20 });
 const lines = (s) => s.trim().split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-const since = Date.now() - days * 864e5;
+// A missed day must not leave a gap: reach back to a day before the last full scan.
+const lastFile = path.join(HOME, "collect-last.json");
+const last = Date.parse(readJson(lastFile, {}).at ?? "") || 0;
+const since = args.length ? 0 : Math.max(Date.now() - 14 * 864e5, Math.min(Date.now() - days * 864e5, last ? last - 864e5 : Infinity));
+const fullScan = !args.length;
 
 let chatIds = args;
 if (!chatIds.length) {
@@ -33,9 +38,11 @@ fs.mkdirSync(STORE, { recursive: true, mode: 0o700 });
 const index = path.join(STORE, "index.jsonl");
 const done = new Set(lines(fs.existsSync(index) ? fs.readFileSync(index, "utf8") : "").map((r) => r.messageId));
 let found = 0;
+const started = Date.now();
+const failedChats = [];
 for (const chatId of chatIds) {
   let msgs;
-  try { msgs = lines(agent("history", chatId, "100")); } catch { console.log(JSON.stringify({ chatId, error: "history failed" })); continue; }
+  try { msgs = lines(agent("history", chatId, "100")); } catch { failedChats.push(chatId); console.log(JSON.stringify({ chatId, error: "history failed" })); continue; }
   const capFile = path.join(CAPTURE, `${chatId}.jsonl`);
   if (fs.existsSync(capFile)) {
     const seen = new Set(msgs.map((m) => m.messageId));
@@ -68,4 +75,5 @@ for (const chatId of chatIds) {
     found++;
   }
 }
-console.log(JSON.stringify({ done: true, scanned: chatIds.length, newPosts: found }));
+if (fullScan && !failedChats.length) writeJson(lastFile, { at: new Date(started).toISOString() });
+console.log(JSON.stringify({ done: true, scanned: chatIds.length, newPosts: found, since: new Date(since).toISOString(), ...(failedChats.length ? { failedChats: failedChats.length } : {}) }));
