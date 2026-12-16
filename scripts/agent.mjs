@@ -10,6 +10,7 @@
 //   node scripts/agent.mjs send <chatId> --file <草稿檔> [--reply <messageId>] [--mention <成員 id>] --confirm <確認碼>
 //                                                     發送：聊天室、回覆對象與全文必須和產生確認碼的預覽完全相同，否則拒絕。
 //                                                     草稿檔內容原樣送出（只去掉結尾一個換行），不經命令列，shell 不會展開草稿內容
+//   node scripts/agent.mjs media <mediaId> <存檔路徑>     下載收到的照片／影片／檔案（history 的 mediaId），只能存到暫存資料夾
 //   node scripts/agent.mjs batch --file <名單檔> --preview  同一範本多個聊天室：編號預覽與確認碼；不送出
 //   node scripts/agent.mjs batch --confirm <確認碼> [--only 1-15] [--skip 7]  送出使用者指定的編號，每則間隔 10～20 秒
 //   node scripts/agent.mjs watch [--important]         持續輸出別人傳來的新訊息，一則一行；--important 只輸出私訊、@ 自己與 @全體
@@ -148,6 +149,7 @@ function messageLine(message, channelName, me) {
     from: message.senderName,
     senderId: message.senderId,
     ...(message.text !== undefined ? { text: message.text } : { type: message.contentType }),
+    ...(message.mediaId ? { mediaId: message.mediaId } : {}),
     ...(message.replyTo ? { replyTo: message.replyTo } : {}),
     ...(message.mentions?.length ? { mentions: message.mentions.length } : {}),
     ...(me && message.mentions?.some((mention) => mention.userId === me) ? { mentionsMe: true } : {}),
@@ -223,6 +225,7 @@ function privateConfirmDir() {
   return confirmDir;
 }
 const BATCH_MAX = 20;
+const MEDIA_MAX_BYTES = 200 * 1024 * 1024;
 const BATCH_GAP_MS = 10_000; // 10–20 s between messages of a batch
 const contentOf = (chatId, replyTo, text, mention) => JSON.stringify([chatId, replyTo ?? null, text, mention ?? null]);
 function issueConfirm(chatId, replyTo, text, mention) {
@@ -328,7 +331,7 @@ function requireChat(state, chatId) {
 }
 
 const [command, ...args] = process.argv.slice(2);
-if (!["chats", "history", "send", "batch", "watch", "status", "login"].includes(command)) {
+if (!["chats", "history", "media", "send", "batch", "watch", "status", "login"].includes(command)) {
   console.error("用法：node scripts/agent.mjs chats [關鍵字] | history <chatId> [筆數] | send <chatId> --file <草稿檔> [--reply <messageId>] [--mention <成員 id>] (--preview | --confirm <確認碼>) | batch --file <名單檔> --preview | batch --confirm <確認碼> [--only 1-15] [--skip 7] | watch [--important] | status | login <qr.png>");
   process.exit(2);
 }
@@ -403,6 +406,32 @@ try {
     const name = nameOf(state, chatId);
     const me = await myIdIn(connection, chatId);
     for (const message of page.messages) console.log(JSON.stringify(messageLine(message, name, me)));
+  } else if (command === "media") {
+    // A received photo, video or file, by the mediaId `history` shows; saved only under the temp folder, private.
+    const [mediaId, out, ...extra] = args;
+    if (!mediaId || !out || extra.length || !/^(msg|file)-[A-Za-z0-9_-]{1,200}$/.test(mediaId)) fail("用法：media <mediaId（history 輸出的 msg-… 或 file-…）> <存檔路徑>");
+    const target = resolve(argPath(out));
+    const temps = [...new Set(["/tmp", tmpdir()].map((dir) => { try { return realpathSync(dir); } catch { return dir; } }))];
+    let parent;
+    try { parent = realpathSync(dirname(target)); } catch (error) { fail(`存檔資料夾不存在：${error.message}`); }
+    if (!temps.some((dir) => parent === dir || parent.startsWith(dir + sep))) fail(`存檔路徑要在暫存資料夾（${temps.join("、")}）底下。`);
+    const connectHost = WILDCARD[config.server.host] ?? config.server.host;
+    const hostHeader = config.server.host in WILDCARD ? `localhost:${config.server.port}` : authority(config.server.host, config.server.port);
+    const cookie = await fetchCookie(connectHost, hostHeader, config.server.port);
+    const { status, mime, bytes } = await new Promise((done, reject) => {
+      const req = request({ host: connectHost, port: config.server.port, path: `/media/${mediaId}`, headers: { Host: hostHeader, Cookie: cookie }, timeout: 60_000 }, (response) => {
+        const chunks = [];
+        let size = 0;
+        response.on("data", (chunk) => { size += chunk.length; if (size > MEDIA_MAX_BYTES) req.destroy(new Error("檔案太大")); else chunks.push(chunk); });
+        response.on("end", () => done({ status: response.statusCode, mime: response.headers["content-type"], bytes: Buffer.concat(chunks) }));
+      });
+      req.on("timeout", () => req.destroy(new Error("timeout")));
+      req.on("error", reject);
+      req.end();
+    }).catch((error) => fail(`下載失敗：${error.message}`));
+    if (status !== 200) fail(`下載失敗（HTTP ${status}）：訊息可能太舊或已收回；先用 history 讀到這則再試。`);
+    try { writeFileSync(target, bytes, { mode: 0o600, flag: "wx" }); } catch (error) { fail(`無法寫入 ${target}：${error.message}`); }
+    console.log(JSON.stringify({ saved: target, mime, bytes: bytes.length }));
   } else if (command === "send") {
     const { options, positional } = parseOptions(args, ["--file", "--reply", "--mention", "--confirm"], ["--preview"]);
     const [chatId, ...extra] = positional;
