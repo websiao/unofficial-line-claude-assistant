@@ -111,7 +111,7 @@ test("state backup restores exactly, and refuses a mistyped copy", () => {
   fs.rmSync(s.env.LINE_ASSISTANT_HOME, { recursive: true });
   fs.writeFileSync(path.join(s.dir, "bad.json"), copy.replace("folder1", "folderl"));
   assert.throws(() => s.run("state", "restore", path.join(s.dir, "bad.json")), (e) => /checksum mismatch/.test(e.stdout));
-  fs.writeFileSync(path.join(s.dir, "good.json"), copy);
+  fs.writeFileSync(path.join(s.dir, "good.json"), copy.replace(/[[\]_]/g, "\\$&")); // as Drive's text view shows it
   assert.deepEqual(JSON.parse(s.run("state", "restore", path.join(s.dir, "good.json"))), { ok: true, products: 1, rosters: 1 });
   const home = s.env.LINE_ASSISTANT_HOME;
   assert.equal(JSON.parse(fs.readFileSync(path.join(home, "drive-map.json"))).products[PRODUCT].folder, "folder1");

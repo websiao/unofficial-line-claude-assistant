@@ -32,7 +32,9 @@ if (cmd === "backup" && arg) {
 } else if (cmd === "saved" && arg) {
   writeJson(path.join(HOME, "backup.json"), { id: arg, at: new Date().toISOString() });
 } else if (cmd === "restore" && arg) {
-  const data = readJson(arg, null);
+  // Drive's text view escapes markdown characters (\[ \] \_ \*); a copy taken from there is accepted as is.
+  let data = null;
+  try { data = JSON.parse(fs.readFileSync(arg, "utf8").trim().replace(/\\([[\]_*])/g, "$1")); } catch { /* reported below */ }
   if (!data?.body || data.sum !== sum(data.body)) fail("checksum mismatch: the file was not copied exactly");
   fs.mkdirSync(HOME, { recursive: true, mode: 0o700 });
   for (const [k, f] of Object.entries(files)) writeJson(path.join(HOME, f), data.body[k]);
