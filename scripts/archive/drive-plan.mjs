@@ -7,6 +7,7 @@
 //   set-folder <product> <id>  |  set-person <product> <name> <id>  |  set-sheet <product> <id> <tabId>
 //   roster-add <product> <fileId> <專科別:姓名,...>   |   rosters
 //   allow <product>                       upload a product that has no roster (the user confirmed it)
+//   skip <product>                        never upload or list any post of this product (the user said so)
 //
 // Products without a roster, and posts whose product is 未分類, are not planned: they are listed under
 // `waiting` for the user to confirm (allow), correct, or hold.
@@ -25,6 +26,7 @@ const rosterFile = path.join(HOME, "rosters.json");
 const map = readJson(mapFile, { products: {}, held: [] });
 map.held ??= [];
 map.allowed ??= [];
+map.skipped ??= [];
 const rosters = readJson(rosterFile, {});
 const prod = (name) => {
   const p = (map.products[name] ??= {});
@@ -45,11 +47,12 @@ function rowOf(product, name) {
   const p = prod(product);
   return (p.rows[name] ??= Math.max(3 + roster(product).length, ...Object.values(p.rows)) + 1);
 }
-const isDone = (m) => map.products[m.product]?.submitted?.includes(m.name) || map.held.some(([k, n]) => k === m.product && n === m.name);
+const isDone = (m) => map.skipped.includes(m.product) || map.products[m.product]?.submitted?.includes(m.name) || map.held.some(([k, n]) => k === m.product && n === m.name);
 
 switch (cmd) {
   case "set-folder": prod(args[0]).folder = args[1]; break;
   case "allow": if (!map.allowed.includes(args[0])) map.allowed.push(args[0]); break;
+  case "skip": if (!map.skipped.includes(args[0])) map.skipped.push(args[0]); break;
   case "set-person": prod(args[0]).people[args[1]] = args[2]; break;
   case "set-sheet": Object.assign(prod(args[0]), { sheet: args[1], tab: Number(args[2]) }); break;
   case "done":
@@ -120,6 +123,6 @@ switch (cmd) {
     process.exit(0);
   }
   default:
-    fail("usage: plan <stageDir> | done <dir>... | hold <dir>... | allow <product> | set-folder | set-person | set-sheet | roster-add | rosters");
+    fail("usage: plan <stageDir> | done <dir>... | hold <dir>... | allow <product> | skip <product> | set-folder | set-person | set-sheet | roster-add | rosters");
 }
 writeJson(mapFile, map);
