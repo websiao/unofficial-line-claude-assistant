@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { HOME, REPO, readJson, writeJson } from "./lib.mjs";
 
-const files = { config: "config.json", rosters: "rosters.json", map: "drive-map.json", last: "collect-last.json" };
+const files = { config: "config.json", rosters: "rosters.json", map: "drive-map.json", last: "collect-last.json", deadlines: "deadlines.json" };
 const sum = (body) => createHash("sha256").update(JSON.stringify(body)).digest("hex").slice(0, 16);
 const [cmd, arg] = process.argv.slice(2);
 const fail = (msg) => { console.log(JSON.stringify({ ok: false, error: msg })); process.exit(1); };
@@ -37,7 +37,7 @@ if (cmd === "backup" && arg) {
   try { data = JSON.parse(fs.readFileSync(arg, "utf8").trim().replace(/\\([[\]_*])/g, "$1")); } catch { /* reported below */ }
   if (!data?.body || data.sum !== sum(data.body)) fail("checksum mismatch: the file was not copied exactly");
   fs.mkdirSync(HOME, { recursive: true, mode: 0o700 });
-  for (const [k, f] of Object.entries(files)) writeJson(path.join(HOME, f), data.body[k]);
+  for (const [k, f] of Object.entries(files)) writeJson(path.join(HOME, f), data.body[k] ?? {});
   autostart();
   console.log(JSON.stringify({ ok: true, products: Object.keys(data.body.map.products ?? {}).length, rosters: Object.keys(data.body.rosters).length }));
 } else if (cmd === "autostart") {

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { photoTitle, ratingOf, reviewTools, sheetRows } from "../scripts/archive/lib.mjs";
+import { deadlineOf, photoTitle, ratingOf, reviewTools, sheetRows } from "../scripts/archive/lib.mjs";
 
 const cfg = { teamPrefix: "TEAM", skipBrackets: ["活動"] };
 const PRODUCT = "【好物】原味雞湯5入體驗組";
@@ -134,4 +134,59 @@ test("drive plan: products without a roster wait for the user; a post with photo
   plan = JSON.parse(s.run("drive-plan", "plan", s.stage));
   assert.deepEqual(plan.map((p) => [p.product, p.noRoster]), [[PRODUCT, false], ["【別款】", true]]);
   fs.rmSync(s.dir, { recursive: true });
+});
+
+test("someone on several rosters: the review's wording picks the product; a team-told product is only a guess", () => {
+  const list = {
+    "【甲牌】海藻鈣顆粒": { source: "x", people: [["營養師", "王小明"]] },
+    "【乙牌】舒緩潔膚乳": { source: "y", people: [["營養師", "王小明"]] },
+  };
+  const { classify } = reviewTools(cfg, list);
+  assert.deepEqual(classify(`這款潔膚乳很溫和，舒緩又不緊繃。${LONG}`, [], at(0), "王小明"), { product: "【乙牌】舒緩潔膚乳", sure: true });
+  const msgs = [text("TEAM-小幫手", 0, "【丙牌】原料 體驗品已寄出")];
+  assert.deepEqual(classify(LONG, msgs, at(5), "李四"), { product: "【丙牌】原料", sure: false });
+});
+
+test("posts that look like promotion from someone on no roster are marked", () => {
+  const { suspect } = reviewTools(cfg, roster);
+  assert.equal(suspect(`看完整健賞成績 https://example.com ${LONG}`, "李四"), true);
+  assert.equal(suspect(`@某人 短影音已確認OK ${LONG}`, "李四"), true);
+  assert.equal(suspect(`評分 5 ${LONG}`, "李四"), false);
+  assert.equal(suspect(`https://example.com ${LONG}`, "王小明"), false, "someone on a roster is never suspected");
+});
+
+test("deadlines come from the team's 教戰守則 post", () => {
+  assert.deepEqual(deadlineOf("@某人 【健賞團教戰守則-【甲牌】海藻鈣顆粒】\n提醒：\n`01/06(三)` 前應協助繳交：健賞體驗心得、評分、照片"), ["【甲牌】海藻鈣顆粒", "01/06(三)"]);
+  assert.equal(deadlineOf("【健賞團-中獎通知】體驗產品已寄出"), null);
+});
+
+test("drive plan: re-matches posts to rosters added later, holds guesses and suspects, fills the deadline", () => {
+  const s = sandbox();
+  const put = (d, m) => { fs.mkdirSync(path.join(s.env.ARCHIVE_DIR, d)); fs.writeFileSync(path.join(s.env.ARCHIVE_DIR, d, "meta.json"), JSON.stringify({ rating: "5", at: at(0), photos: [], ...m })); };
+  put("a", { name: "王小明", product: "【別款】原料", sure: false, text: `原味雞湯很好喝 ${LONG}` });
+  put("b", { name: "李四", product: "【別款】原料", sure: false, text: LONG });
+  put("c", { name: "趙五", product: "【別款】原料", suspect: true, text: LONG });
+  fs.writeFileSync(path.join(s.env.LINE_ASSISTANT_HOME, "deadlines.json"), JSON.stringify({ "【好物】原味雞湯": ["01/06(三)", at(0)] }));
+  let plan = JSON.parse(s.run("drive-plan", "plan", s.stage));
+  assert.deepEqual(plan[0].people.map((x) => [x.name, x.was]), [["王小明", "【別款】原料"]]);
+  assert.match(fs.readFileSync(plan[0].csv.path, "utf8").split("\n")[1], /"心得截稿日","01\/06\(三\)","3位"/);
+  assert.deepEqual(plan[1].waiting, {
+    "【別款】原料": [{ dir: "b", name: "李四", photos: 0 }],
+    "疑似非心得": [{ dir: "c", name: "趙五", photos: 0, product: "【別款】原料" }],
+  });
+  s.run("drive-plan", "confirm", "b", PRODUCT);
+  s.run("drive-plan", "confirm", "c", PRODUCT);
+  plan = JSON.parse(s.run("drive-plan", "plan", s.stage));
+  assert.deepEqual(plan[0].people.map((x) => x.name), ["王小明", "李四", "趙五"]);
+  fs.rmSync(s.dir, { recursive: true });
+});
+
+test("forwarded invitations and sign-ups are never reviews, even from someone on the roster", () => {
+  const { reviews } = reviewTools(cfg, roster);
+  const msgs = [
+    text("營養師-王小明", 0, `各位醫友大家好 總幹事又來幫忙大家推播一下 原味雞湯 ${LONG}`),
+    text("護理師-陳大華", 10, `想報名【好物】原味雞湯的體驗 ${LONG}`),
+    text("藥師-林一二", 30, `原味雞湯 評分 4.5 ${LONG}`),
+  ];
+  assert.deepEqual(reviews(msgs).map((r) => [r.name, r.rating]), [["林一二", "4.5"]]);
 });

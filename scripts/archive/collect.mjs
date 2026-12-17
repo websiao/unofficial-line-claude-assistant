@@ -10,7 +10,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { CAPTURE, HOME, REPO, STORE, config, readJson, reviewTools, rosters, writeJson } from "./lib.mjs";
+import { CAPTURE, HOME, REPO, STORE, config, deadlineOf, readJson, reviewTools, rosters, writeJson } from "./lib.mjs";
 
 const args = process.argv.slice(2);
 const days = args[0] === "--days" ? Number(args.splice(0, 2)[1]) : 2;
@@ -38,6 +38,9 @@ fs.mkdirSync(STORE, { recursive: true, mode: 0o700 });
 const index = path.join(STORE, "index.jsonl");
 const done = new Set(lines(fs.existsSync(index) ? fs.readFileSync(index, "utf8") : "").map((r) => r.messageId));
 let found = 0;
+// Deadlines from the team's 教戰守則 posts: { product: [date, at] }, the latest post winning.
+const deadFile = path.join(HOME, "deadlines.json");
+const deadlines = readJson(deadFile, {});
 const started = Date.now();
 const failedChats = [];
 for (const chatId of chatIds) {
@@ -49,10 +52,14 @@ for (const chatId of chatIds) {
     msgs = [...msgs, ...lines(fs.readFileSync(capFile, "utf8")).filter((m) => m.messageId && !seen.has(m.messageId) && seen.add(m.messageId))]
       .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   }
-  for (const { m, name, photos, rating, product } of tools.reviews(msgs, done)) {
+  for (const x of msgs) {
+    const d = tools.isTeam(x.from) && deadlineOf(x.text);
+    if (d && !(deadlines[d[0]]?.[1] >= x.at)) deadlines[d[0]] = [d[1], x.at];
+  }
+  for (const { m, name, photos, rating, product, sure, suspect } of tools.reviews(msgs, done)) {
     const dir = path.join(STORE, `${tw(m.at).slice(0, 10)}_${safe(m.from)}_${m.messageId.slice(-6)}`);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const meta = { name, from: m.from, chat: m.chat, at: m.at, product, rating, text: m.text, photos: [] };
+    const meta = { name, from: m.from, chat: m.chat, at: m.at, product, sure, suspect, rating, text: m.text, photos: [] };
     for (const [i, p] of photos.entries()) {
       const dest = path.join(dir, `photo${i + 1}`);
       const cached = fs.existsSync(path.join(CAPTURE, "media")) && fs.readdirSync(path.join(CAPTURE, "media")).find((f) => f.startsWith(`${p.mediaId}.`));
@@ -71,9 +78,10 @@ for (const chatId of chatIds) {
     fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify(meta), { mode: 0o600 });
     fs.appendFileSync(index, JSON.stringify({ messageId: m.messageId, chatId, at: m.at, dir: path.basename(dir) }) + "\n", { mode: 0o600 });
     done.add(m.messageId);
-    console.log(JSON.stringify({ name, product, photos: photos.length, saved: meta.photos.length, dir: path.basename(dir) }));
+    console.log(JSON.stringify({ name, product, ...(sure ? {} : { guessed: true }), ...(suspect ? { suspect: true } : {}), photos: photos.length, saved: meta.photos.length, dir: path.basename(dir) }));
     found++;
   }
 }
+writeJson(deadFile, deadlines);
 if (fullScan && !failedChats.length) writeJson(lastFile, { at: new Date(started).toISOString() });
 console.log(JSON.stringify({ done: true, scanned: chatIds.length, newPosts: found, since: new Date(since).toISOString(), ...(failedChats.length ? { failedChats: failedChats.length } : {}) }));

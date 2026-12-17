@@ -8,9 +8,13 @@
 //   roster-add <product> <fileId> <專科別:姓名,...>   |   rosters
 //   allow <product>                       upload a product that has no roster (the user confirmed it)
 //   skip <product>                        never upload or list any post of this product (the user said so)
+//   confirm <dir> [product]               the user checked this post: it is a review (of product, if given)
 //
-// Products without a roster, and posts whose product is 未分類, are not planned: they are listed under
-// `waiting` for the user to confirm (allow), correct, or hold.
+// Before planning, a post whose product has no roster or was only guessed is matched again against the rosters
+// as they are now (a roster may have come after the post); a clear match moves it and is shown as `was`.
+// Not planned, listed under `waiting` for the user instead: products without a roster (allow), posts whose
+// product is 未分類 or only guessed (`guessed: true`), and posts that look like no review (under 疑似非心得);
+// `confirm`, `hold` or `skip` settles them.
 //
 // State lives in $LINE_ASSISTANT_HOME (default ~/.line-assistant): drive-map.json, rosters.json.
 // It holds Drive ids and names, never review text, so the daily backup stays small; a person counts as
@@ -19,7 +23,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { HOME, STORE, csvOf, photoTitle, readJson, sheetRows, writeJson } from "./lib.mjs";
+import { HOME, STORE, config, csvOf, grams, photoTitle, readJson, reviewTools, sheetRows, writeJson } from "./lib.mjs";
 
 const mapFile = path.join(HOME, "drive-map.json");
 const rosterFile = path.join(HOME, "rosters.json");
@@ -28,12 +32,22 @@ map.held ??= [];
 map.allowed ??= [];
 map.skipped ??= [];
 const rosters = readJson(rosterFile, {});
+const deadlines = readJson(path.join(HOME, "deadlines.json"), {});
+const tools = reviewTools(config(), rosters);
+// A product's deadline: its own entry, else the 教戰守則 title sharing the most wording with it (at least 3 pairs).
+function deadline(product) {
+  if (deadlines[product]) return deadlines[product][0];
+  const g = grams(product.replace(/體驗.*$/, ""));
+  const s = Object.entries(deadlines).map(([k, v]) => [v[0], [...grams(k)].filter((x) => g.has(x)).length]).sort((a, b) => b[1] - a[1]);
+  return s[0]?.[1] >= 3 ? s[0][0] : "";
+}
 const prod = (name) => {
   const p = (map.products[name] ??= {});
   p.people ??= {}; p.submitted ??= []; p.rows ??= {}; p.folder ??= null; p.sheet ??= null; p.tab ??= null;
   return p;
 };
 const meta = (dir) => JSON.parse(fs.readFileSync(path.join(STORE, dir, "meta.json"), "utf8"));
+const saveMeta = (dir, m) => fs.writeFileSync(path.join(STORE, dir, "meta.json"), JSON.stringify(m), { mode: 0o600 });
 const posts = () => (fs.existsSync(STORE) ? fs.readdirSync(STORE).sort() : []).filter((d) => fs.existsSync(path.join(STORE, d, "meta.json")));
 const sha = (f) => createHash("sha256").update(fs.readFileSync(f)).digest("hex");
 const roster = (product) => rosters[product]?.people ?? [];
@@ -53,6 +67,14 @@ switch (cmd) {
   case "set-folder": prod(args[0]).folder = args[1]; break;
   case "allow": if (!map.allowed.includes(args[0])) map.allowed.push(args[0]); break;
   case "skip": if (!map.skipped.includes(args[0])) map.skipped.push(args[0]); break;
+  case "confirm": {
+    const m = meta(args[0] ?? fail("usage: confirm <dir> [product]"));
+    if (args[1]) m.product = args[1];
+    Object.assign(m, { sure: true, suspect: false });
+    saveMeta(args[0], m);
+    console.log(JSON.stringify({ dir: args[0], product: m.product }));
+    break;
+  }
   case "set-person": prod(args[0]).people[args[1]] = args[2]; break;
   case "set-sheet": Object.assign(prod(args[0]), { sheet: args[1], tab: Number(args[2]) }); break;
   case "done":
@@ -83,11 +105,17 @@ switch (cmd) {
     const waiting = {};
     for (const dir of posts()) {
       const m = meta(dir);
-      if (isDone(m)) continue;
-      if (m.product === "未分類" || (!roster(m.product).length && !map.allowed.includes(m.product))) {
-        (waiting[m.product] ??= []).push({ dir, name: m.name, from: m.from, photos: m.photos.length });
-        continue;
+      let was;
+      if (!roster(m.product).length || m.sure === false) {
+        const r = tools.rosterMatch(m.text ?? "", m.name);
+        if (r && r !== m.product) { was = m.product; m.product = r; m.sure = true; saveMeta(dir, m); }
+        else if (r) { m.sure = true; saveMeta(dir, m); }
       }
+      if (isDone(m)) continue;
+      const wait = (key, extra) => (waiting[key] ??= []).push({ dir, name: m.name, from: m.from, photos: m.photos.length, ...extra });
+      if (m.suspect) { wait("疑似非心得", { product: m.product }); continue; }
+      if (m.product === "未分類" || (!roster(m.product).length && !map.allowed.includes(m.product))) { wait(m.product); continue; }
+      if (m.sure === false) { wait(m.product, { guessed: true }); continue; }
       const known = map.products[m.product];
       const p = (products[m.product] ??= { product: m.product, folder: known?.folder ?? null, sheet: known?.sheet ?? null, tab: known?.tab ?? null, noRoster: !roster(m.product).length, people: [], fill: {} });
       // One review per person and product: the first with photos wins over a text-only repeat.
@@ -102,7 +130,7 @@ switch (cmd) {
         fs.chmodSync(staged, 0o600);
         return { title, path: staged, sha256: sha(staged), mime: ph.file.endsWith(".png") ? "image/png" : ph.file.endsWith(".mp4") ? "video/mp4" : "image/jpeg" };
       });
-      p.people.push({ dir, name: m.name, onRoster: roster(m.product).some((r) => r[1] === m.name), folder: known?.people?.[m.name] ?? null, photos });
+      p.people.push({ dir, name: m.name, ...(was ? { was } : {}), onRoster: roster(m.product).some((r) => r[1] === m.name), folder: known?.people?.[m.name] ?? null, photos });
       p.fill[m.name] = [m.name, m.text, m.rating, photos.length ? "已交照片" : "缺照片"];
     }
     const out = Object.values(products).map(({ fill, ...p }) => {
@@ -110,6 +138,7 @@ switch (cmd) {
       // pasted from a temporary sheet, so rows already there (and their text) are never sent again.
       const base = sheetRows(p.product, roster(p.product), {});
       const extras = new Set([...(map.products[p.product]?.submitted ?? []), ...Object.keys(fill)].filter((n) => !roster(p.product).some((r) => r[1] === n)));
+      base[1][4] = deadline(p.product);
       base[1][5] = `${roster(p.product).length || extras.size}位`;
       const grid = p.sheet ? [[], base[1]] : base.slice(0, 3 + roster(p.product).length);
       for (const [n, row] of Object.entries(fill)) grid[rowOf(p.product, n) - 1] = row;
@@ -123,6 +152,6 @@ switch (cmd) {
     process.exit(0);
   }
   default:
-    fail("usage: plan <stageDir> | done <dir>... | hold <dir>... | allow <product> | skip <product> | set-folder | set-person | set-sheet | roster-add | rosters");
+    fail("usage: plan <stageDir> | done <dir>... | hold <dir>... | allow <product> | skip <product> | confirm <dir> [product] | set-folder | set-person | set-sheet | roster-add | rosters");
 }
 writeJson(mapFile, map);

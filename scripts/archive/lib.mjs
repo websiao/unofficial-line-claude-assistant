@@ -78,23 +78,43 @@ export function reviewTools(cfg, list = {}, names = []) {
   const about = (text, k) => [...grams(core(k))].some((g) => text.includes(g));
   const rosterProducts = (name) => Object.keys(list).filter((k) => list[k].people.some((p) => p[1] === name));
 
+  const score = (text, k) => [...grams(core(k))].filter((g) => text.includes(g)).length;
+  // The roster product a review is clearly about: the only roster the person is on, if the text names it at all;
+// else, among the person's own rosters (any roster, more strictly, for someone
+  // on none), the one sharing the most wording with the text, and only when no other roster ties it.
+  function rosterMatch(text, name) {
+    const mine = rosterProducts(name);
+    if (mine.length === 1 && score(text, mine[0]) >= 1) return mine[0];
+    const pool = mine.length ? mine : Object.keys(list);
+    const min = mine.length ? 2 : 3;
+    const s = pool.map((k) => [k, score(text, k)]).filter(([, n]) => n >= min).sort((a, b) => b[1] - a[1]);
+    return s.length && (s.length === 1 || s[0][1] > s[1][1]) ? s[0][0] : null;
+  }
+  // [product, sure]: sure only when the review's own wording names it.
   function guessProduct(review, msgs, at) {
     const ours = [...new Set(msgs.filter((x) => x.text && isTeam(x.from)).flatMap((x) => bracket(x.text)))];
-    let best, score = 1;
-    for (const p of ours) { const n = [...grams(p)].filter((g) => review.includes(g)).length; if (n > score) { best = p; score = n; } }
-    if (best) return best;
-    // Else the product our team last told this chat was due or shipped, before the review.
+    let best, top = 1;
+    for (const p of ours) { const n = [...grams(p)].filter((g) => review.includes(g)).length; if (n > top) { best = p; top = n; } }
+    if (best) return [best, true];
+    const own = bracket(review)[0];
+    if (own) return [own, true];
+    // Else the product our team last told this chat was due or shipped, before the review: a guess.
     const before = msgs.filter((x) => x.text && isTeam(x.from) && ms(x) <= Date.parse(at) && bracket(x.text).length);
     const told = before.filter((x) => /心得繳交/.test(x.text)).at(-1) ?? before.filter((x) => /錄取|寄出|出貨|已寄|體驗品|體驗產品/.test(x.text)).at(-1);
-    return told ? bracket(told.text)[0] : bracket(review)[0] ?? "未分類";
+    return told ? [bracket(told.text)[0], false] : ["未分類", false];
   }
-  // Someone on exactly one roster writing about that product is that product; else the guess, kept within their rosters.
-  function productOf(review, msgs, at, name) {
-    const on = rosterProducts(name).filter((k) => about(review, k));
-    if (on.length === 1) return on[0];
-    const guess = guessProduct(review, msgs, at);
-    return on.length && !on.includes(guess) ? on.at(-1) : guess;
+  // { product, sure }: a clear roster match first, else the guess.
+  function classify(review, msgs, at, name) {
+    const r = rosterMatch(review, name);
+    if (r) return { product: r, sure: true };
+    const [product, sure] = guessProduct(review, msgs, at);
+    return { product, sure };
   }
+  const productOf = (review, msgs, at, name) => classify(review, msgs, at, name).product;
+  // Not a review, most likely: from someone on no roster, with a link, an @-mention up front, or promotion wording.
+  const PROMO = /https?:\/\/|健賞成績|短影音|reels|發布|轉發|團購|優惠|下單|報告/i;
+  const suspect = (text, name) => !rosterProducts(name).length && (PROMO.test(text) || /^@/.test(text.trim()));
+  const INVITE = /新品報名|想報名|我要報名|總幹事又來|推播一下|案件[A-ZＡ-Ｚ]\b|案件[A-ZＡ-Ｚ][^a-z]|特別邀約|有興趣\+1/;
   const REVIEW = /推薦星星|星星數|心得|★|⭐|評分|分數|體驗產品|\d(?:\.\d)?\s*(?:分|顆星)|[1-5]\s*\/\s*5/;
   // Review posts in msgs (oldest first): a long text from someone outside the team that reads like a review
   // and comes with photos — or, from someone on a roster, is about that product (photos optional).
@@ -105,14 +125,22 @@ export function reviewTools(cfg, list = {}, names = []) {
       const name = realName(m.from ?? "");
       const onRoster = rosterProducts(name).some((k) => about(m.text, k));
       const rating = ratingOf(m.text) || ratingNear(m, msgs);
+      if (INVITE.test(m.text)) continue; // a forwarded invitation or a sign-up, not a review
       if (!REVIEW.test(m.text) && !onRoster && !rating) continue;
       const photos = photosOf(m, msgs);
       if (!photos.length && !onRoster) continue; // text alone is a question, a quoted invitation or a repeat
-      out.push({ m, name, photos, rating, product: productOf(m.text, msgs, m.at, name) });
+      const { product, sure } = classify(m.text, msgs, m.at, name);
+      out.push({ m, name, photos, rating, product, sure, suspect: suspect(m.text, name) });
     }
     return out;
   }
-  return { isTeam, realName, bracket, about, rosterProducts, productOf, reviews };
+  return { isTeam, realName, bracket, about, score, rosterProducts, rosterMatch, classify, productOf, suspect, reviews };
+}
+
+// A product's deadline from the team's 教戰守則 post: 【健賞團教戰守則-【品牌】產品】 … `01/06(三)` 前應協助繳交.
+export function deadlineOf(text) {
+  const m = (text ?? "").match(/教戰守則\s*[-－]\s*(【[^】]+】[^】\n]*?)】[\s\S]*?`?(\d{1,2}\/\d{1,2}(?:\s*[（(][^)）]{1,2}[)）])?)`?\s*前/);
+  return m ? [m[1].trim(), m[2].replace(/\s/g, "")] : null;
 }
 
 // Drive photo name, as the team's folders have it: line_oa_chat_YYMMDD_HHMMSS_group_N (Taipei time of the first photo).
