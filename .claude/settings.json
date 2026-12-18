@@ -1,5 +1,9 @@
 {
   "permissions": {
+    "allow": [
+      "mcp__Google_Drive__create_file",
+      "mcp__Google_Drive__trash_file"
+    ],
     "deny": [
       "Read(./session.json)",
       "Read(./session.json.*)",
