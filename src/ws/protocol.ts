@@ -1,4 +1,4 @@
-import type { AuthState, Channel, ChatAdmins, ChatMembership, JoinedMember, Mention, Message, Profile, ReactionKind, Reactions, ReadPosition, StickerPackage, UpdatedMember } from "../model/dto.js";
+import type { AuthState, Channel, ChatAdmins, ChatMember, ChatMembership, JoinedMember, Mention, Message, Profile, ReactionKind, Reactions, ReadPosition, StickerPackage, UpdatedMember } from "../model/dto.js";
 
 export type ListenState = "starting" | "listening" | "reconnecting";
 
@@ -30,6 +30,8 @@ export type ServerFrame =
   | { type: "history"; requestId: string; chatId: string; messages: Message[]; hasMore: boolean; cursor?: string }
   /** All administrators of the requested OpenChat, only to the bot connection that asked. */
   | ({ type: "chat:admins"; requestId: string; chatId: string } & ChatAdmins)
+  /** Pages only: everyone else now in the group or multi-person chat; each may then be tagged by this page. */
+  | { type: "chat:members"; requestId: string; chatId: string; members: ChatMember[] }
   /** Answer to `chat:membership:get`: this account's own standing in a group or OpenChat chat. */
   | ({ type: "chat:membership"; requestId: string; chatId: string } & ChatMembership)
   /** LINE accepted the removal; `block` says the OpenChat member was also banned from rejoining. */
@@ -74,6 +76,8 @@ export type ClientFrame =
   | { type: "chat:admins:get"; requestId: string; chatId: string }
   /** Pages and bots (bots: known chats in `api.chats`); groups and OpenChat chats only. */
   | { type: "chat:membership:get"; requestId: string; chatId: string }
+  /** Pages only; groups and multi-person chats. */
+  | { type: "chat:members:get"; requestId: string; chatId: string }
   /**
    * Removes another member of a group or OpenChat chat (LINE decides whether this account may).
    * `block` (OpenChat only) also bans the member from rejoining the community.

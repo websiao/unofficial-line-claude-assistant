@@ -136,6 +136,13 @@ class FakeProvider {
     if (channel.kind === "group") return { memberId: "u-me" };
     return { memberId: this.ownMemberId, ...(this.membershipRole ? { role: this.membershipRole } : {}) };
   }
+  chatMembers = [];
+  chatMembersError = undefined;
+  async fetchChatMembers(channel) {
+    this.calls.push(["members", channel]);
+    if (this.chatMembersError) throw this.chatMembersError;
+    return this.chatMembers;
+  }
   removeError = undefined;
   async removeMember(channel, memberId, block) {
     this.calls.push(["remove", channel, memberId, block]);
@@ -2618,6 +2625,57 @@ test("pages and bots learn their own membership; bots only for allowed group and
   const failed = await env.ask(bot, "chat:membership:get", { chatId: SQUARE });
   assert.equal(failed.code, "MEMBERSHIP_FAILED");
   assert.equal(JSON.stringify(failed).includes("offline"), false);
+});
+
+test("a page may tag anyone the group's latest member list named, only on that connection, chat and account", async (t) => {
+  const env = await memberEnv(t);
+  const silent = `u${"7".repeat(32)}`;
+  const stranger = `u${"8".repeat(32)}`;
+  let tags = 0;
+  const tag = async (client, userId, chatId = CHAT) => {
+    const requestId = `tag-${++tags}`;
+    client.socket.send(JSON.stringify({ type: "message:send", requestId, chatId, text: "@阿靜 測試", mentions: [{ userId, start: 0, end: 3 }] }));
+    return client.until((frame) => frame.requestId === requestId);
+  };
+  assert.equal((await tag(env.page, silent)).code, "INVALID_REQUEST", "someone who never spoke cannot be tagged before a member lookup");
+
+  env.provider.chatMembers = [{ userId: silent, displayName: "阿靜" }, { userId: "not-a-mid", displayName: "壞資料" }];
+  assert.deepEqual(await env.ask(env.page, "chat:members:get", { chatId: CHAT }), {
+    type: "chat:members", requestId: "member-1", chatId: CHAT, members: [{ userId: silent, displayName: "阿靜" }],
+  });
+  assert.equal((await tag(env.page, silent)).type, "sent");
+  assert.deepEqual(env.provider.textOptions.at(-1), { mentions: [{ userId: silent, start: 0, end: 3 }] });
+  assert.equal((await tag(env.page, stranger)).code, "INVALID_REQUEST", "someone not on the list stays untaggable");
+  assert.equal((await tag(env.page, silent, OTHER)).code, "INVALID_REQUEST", "the list grants only its own chat");
+
+  const other = connect(env.port, { Origin: `http://127.0.0.1:${env.port}`, Cookie: env.cookie });
+  t.after(() => other.socket.close());
+  await other.opened;
+  await other.until((frame) => frame.type === "channels");
+  assert.equal((await tag(other, silent)).code, "INVALID_REQUEST", "another page needs its own lookup");
+
+  const bot = await env.open();
+  bot.socket.send(JSON.stringify({ type: "chat:members:get", requestId: "b1", chatId: CHAT }));
+  assert.equal((await bot.until((frame) => frame.type === "error")).code, "UNKNOWN_TYPE", "bots cannot list members");
+
+  assert.equal((await env.ask(env.page, "chat:members:get", { chatId: SQUARE })).code, "CHAT_MEMBERS_UNSUPPORTED");
+  assert.equal((await env.ask(env.page, "chat:members:get", { chatId: `u${"9".repeat(32)}` })).code, "CHAT_MEMBERS_UNSUPPORTED");
+
+  env.provider.chatMembersError = new Error("secret-detail");
+  const failed = await env.ask(env.page, "chat:members:get", { chatId: CHAT });
+  assert.equal(failed.code, "CHAT_MEMBERS_FAILED");
+  assert.equal(JSON.stringify(failed).includes("secret-detail"), false);
+  assert.equal((await tag(env.page, silent)).code, "INVALID_REQUEST", "a new lookup revokes the old grant even when it fails");
+
+  env.provider.chatMembersError = undefined;
+  await new Promise((resolve) => setTimeout(resolve, 1100)); // past the per-second send and lookup budgets
+  await env.ask(env.page, "chat:members:get", { chatId: CHAT });
+  const resent = await tag(env.page, silent);
+  assert.equal(resent.type, "sent", resent.code);
+  await env.login.logout();
+  await env.login.restore();
+  await settle();
+  assert.equal((await tag(env.page, silent)).code, "INVALID_REQUEST", "an account change clears every member grant");
 });
 
 test("members are removed through the adapter with the chat kind's id, blocking only in OpenChat", async (t) => {

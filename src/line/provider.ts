@@ -3,7 +3,7 @@ import { BaseClient, type Device, type FetchLike } from "@evex/linejs/base";
 import { LINEStruct } from "@evex/linejs/thrift";
 import type { Message as LineMessage, SquareEvent, SquareMessage as LineSquareMessage } from "@evex/linejs-types";
 import { avatarMediaId, mp4DurationMs, sniffImage, sniffMedia, type AvatarHost, type MediaBytes } from "../media/service.js";
-import type { Channel, ChannelRef, ChatAdmin, ChatAdmins, ChatMembership, HistoryPage, JoinedMember, MemberRole, Mention, Message, Profile, ReactionKind, Reactions, ReadPosition, SquareNote, StickerPackage, UpdatedMember } from "../model/dto.js";
+import type { Channel, ChannelRef, ChatAdmin, ChatAdmins, ChatMember, ChatMembership, HistoryPage, JoinedMember, MemberRole, Mention, Message, Profile, ReactionKind, Reactions, ReadPosition, SquareNote, StickerPackage, UpdatedMember } from "../model/dto.js";
 import { withMyReaction } from "../model/store.js";
 import { discardResponse, readResponseText } from "../response.js";
 import { memberRole, mentionMetadata, parseMentions, replyTarget } from "./members.js";
@@ -111,6 +111,11 @@ export interface LineProvider {
   /** This account's own standing in a group or OpenChat chat; other chat kinds have no member management. */
   fetchMembership(channel: ChannelRef): Promise<ChatMembership>;
   /**
+   * Everyone else currently in a group or multi-person chat (LINE's member list, not who has spoken), with the
+   * name this account sees for each. OpenChat and 1:1 chats have no such list here.
+   */
+  fetchChatMembers(channel: ChannelRef): Promise<ChatMember[]>;
+  /**
    * Removes another member: from a group (LINE lets any member), or from an OpenChat chat's whole community
    * (LINE lets managers; nothing is checked here). `block` also bans an OpenChat member from rejoining;
    * groups cannot block.
@@ -155,6 +160,8 @@ const SQUARE_LOOKUP_CONCURRENCY = 5;
 // getSquareMembers takes a list; its limit is undocumented, so batches stay well under the 100 of getContactsV2.
 const SQUARE_MEMBER_BATCH = 50;
 const MAX_LOOKUPS_PER_CALL = 100;
+// LINE groups hold at most 500 members; a longer list is not a real member list.
+const MAX_CHAT_MEMBERS = 500;
 const LOOKUP_TIMEOUT_MS = 5000;
 const LOOKUP_RETRY_MS = 5 * 60 * 1000;
 // Past this many remembered failures, expired ones are dropped (they no longer block a retry anyway).
@@ -1910,6 +1917,23 @@ export class EvexLineProvider implements LineProvider {
     const role = memberRole(squareMember.role);
     if (!role && squareMember.role !== "MEMBER" && squareMember.role !== 10) throw new Error("MEMBERSHIP_INVALID_ROLE");
     return role ? { memberId, role } : { memberId };
+  }
+
+  async fetchChatMembers(channel: ChannelRef): Promise<ChatMember[]> {
+    const client = this.requireClient();
+    if (channel.kind !== "group" && channel.kind !== "room") throw new Error("CHAT_MEMBERS_UNSUPPORTED");
+    const { chats } = await client.base.talk.getChats({ chatMids: [channel.channelId], withMembers: true, withInvitees: false });
+    const chat = chats?.[0];
+    if (this.client !== client || this.stopped) throw new Error("SESSION_CHANGED");
+    if (chat?.chatMid !== channel.channelId) throw new Error("CHAT_MEMBERS_INVALID_CHAT");
+    const own = this.getProfile().userId;
+    const mids = Object.keys(chat.extra?.groupExtra?.memberMids ?? {}).filter((mid) => TALK_USER_MID.test(mid) && mid !== own).slice(0, MAX_CHAT_MEMBERS);
+    // Names come through the usual time-boxed lookup; one that fails keeps the generic member name.
+    for (let start = 0; start < mids.length; start += MAX_LOOKUPS_PER_CALL) {
+      await this.resolveMembers(client, "talk", mids.slice(start, start + MAX_LOOKUPS_PER_CALL));
+      if (this.client !== client || this.stopped) throw new Error("SESSION_CHANGED");
+    }
+    return mids.map((mid) => ({ userId: mid, displayName: this.profiles.get(mid)?.name ?? UNKNOWN_MEMBER }));
   }
 
   async removeMember(channel: ChannelRef, memberId: string, block: boolean): Promise<void> {

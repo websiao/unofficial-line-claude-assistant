@@ -45,6 +45,12 @@ export interface ChatAdmins {
   admins: ChatAdmin[];
 }
 
+/** Someone currently in a group or multi-person chat, as LINE's member list has them. */
+export interface ChatMember {
+  userId: string;
+  displayName: string;
+}
+
 /** This account's own standing in a group or OpenChat chat. */
 export interface ChatMembership {
   /** The id other members see this account as: its mid in a group, its member id ("p…") in OpenChat. */

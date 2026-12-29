@@ -2069,6 +2069,35 @@ test("own membership: groups answer locally, OpenChat asks LINE for the role and
   await assert.rejects(provider.fetchMembership({ channelId: GROUP_A, kind: "group" }), /NOT_AUTHENTICATED/);
 });
 
+test("group members come from LINE's member list with the names this account sees, never including the account itself", async () => {
+  const calls = [];
+  let chatMid = GROUP_A;
+  const base = fakeBase({ talk: {
+    async getChats({ chatMids, withMembers }) {
+      calls.push(["chats", chatMids, withMembers]);
+      return { chats: [{ chatMid, extra: { groupExtra: { memberMids: { [ME]: 1, [mid(1)]: 2, [mid(2)]: 3, "not-a-mid": 4 } } } }] };
+    },
+    async getContactsV2({ mids }) {
+      calls.push(["contacts", mids]);
+      return { contacts: Object.fromEntries(mids.map((m) => [m, { contact: { mid: m, displayName: `名-${m.slice(-3)}` } }])) };
+    },
+  } });
+  const { provider } = await activeProvider(base);
+  for (const kind of ["group", "room"]) {
+    calls.length = 0;
+    assert.deepEqual(await provider.fetchChatMembers({ channelId: GROUP_A, kind }), [
+      { userId: mid(1), displayName: `名-${mid(1).slice(-3)}` },
+      { userId: mid(2), displayName: `名-${mid(2).slice(-3)}` },
+    ]);
+    assert.deepEqual(calls[0], ["chats", [GROUP_A], true], "asks LINE for the chat with its members");
+  }
+  for (const kind of ["user", "square"]) await assert.rejects(provider.fetchChatMembers({ channelId: GROUP_A, kind }), /CHAT_MEMBERS_UNSUPPORTED/);
+  chatMid = GROUP_B;
+  await assert.rejects(provider.fetchChatMembers({ channelId: GROUP_A, kind: "group" }), /CHAT_MEMBERS_INVALID_CHAT/, "LINE must answer about the asked chat");
+  await provider.close();
+  await assert.rejects(provider.fetchChatMembers({ channelId: GROUP_A, kind: "group" }), /NOT_AUTHENTICATED/);
+});
+
 test("removing members: groups use deleteOtherFromChat, OpenChat updates the membership state of a member of this community only", async () => {
   const COMMUNITY = `s${"c".repeat(32)}`;
   const TARGET = `p${"t".repeat(32)}`;

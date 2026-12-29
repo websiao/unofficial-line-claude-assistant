@@ -317,6 +317,40 @@ test("send: a failure with nothing in history is reported as unknown, never as s
   assert.equal(result.lines[0].sent, "unknown");
 });
 
+test("members and send --mention: someone who never spoke is tagged through the group's member list", async (t) => {
+  const SILENT = `u${"7".repeat(32)}`;
+  const { fake, dir } = await setup(t, {
+    behave: (frame, ws) => {
+      if (frame.type !== "chat:members:get") return;
+      if (frame.chatId === "g1") ws.send(JSON.stringify({ type: "chat:members", requestId: frame.requestId, chatId: "g1", members: [{ userId: SILENT, displayName: "阿靜" }, { userId: `u${"8".repeat(32)}`, displayName: "Bob" }] }));
+      else ws.send(JSON.stringify({ type: "error", requestId: frame.requestId, code: "CHAT_MEMBERS_UNSUPPORTED", message: "x" }));
+      return "handled";
+    },
+  });
+  const listed = await run(dir, ["members", "g1", "阿"]);
+  assert.equal(listed.code, 0, listed.stderr);
+  assert.deepEqual(listed.lines, [{ chatId: "g1", chat: "Team", userId: SILENT, name: "阿靜" }]);
+  const refused = await run(dir, ["members", "c1"]);
+  assert.notEqual(refused.code, 0);
+  assert.match(refused.stderr, /只有群組/);
+
+  const { file, preview: shown } = await preview(t, dir, "g1", "@阿靜 測試", ["--mention", SILENT]);
+  assert.deepEqual(shown.mention, { userId: SILENT, name: "阿靜" });
+  const sent = await run(dir, ["send", "g1", "--file", file, "--mention", SILENT, "--confirm", shown.confirm]);
+  assert.equal(sent.code, 0, sent.stderr);
+  assert.equal(sent.lines[0].sent, true);
+  const frame = fake.sent().at(-1);
+  assert.deepEqual(frame.mentions, [{ userId: SILENT, start: 0, end: 3 }]);
+  // The member list is asked on the same connection that sends, which is what lets the service accept the tag.
+  const sender = fake.received.lastIndexOf(frame);
+  assert.ok(fake.received.slice(0, sender).some((other) => other.type === "chat:members:get"));
+
+  const outsider = await draft(t, "@誰 測試");
+  const missing = await run(dir, ["send", "g1", "--file", outsider, "--mention", `u${"9".repeat(32)}`, "--preview"]);
+  assert.notEqual(missing.code, 0);
+  assert.match(missing.stderr, /不在這個聊天室的成員名單裡/);
+});
+
 test("send: a reply whose message the service no longer has is not sent", async (t) => {
   const { fake, dir } = await setup(t);
   const { file, preview: shown } = await preview(t, dir, "c1", "hello", ["--reply", "m0"]);

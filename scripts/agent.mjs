@@ -5,6 +5,7 @@
 //
 //   node scripts/agent.mjs chats [關鍵字]              列出聊天室（id、種類、未讀、名稱），依最近活動排序
 //   node scripts/agent.mjs history <chatId> [筆數]     讀最近的訊息（預設 20、最多 100），舊到新
+//   node scripts/agent.mjs members <chatId> [關鍵字]    群組現在的成員（不只發過言的人）：userId 與 LINE 顯示的名稱，給 send --mention 用
 //   node scripts/agent.mjs send <chatId> --file <草稿檔> [--reply <messageId>] [--mention <成員 id>] --preview
 //                                                     發送前的預覽：聊天室、種類、被回覆的訊息與草稿全文，外加確認碼；不送出、不刪檔
 //   node scripts/agent.mjs send <chatId> --file <草稿檔> [--reply <messageId>] [--mention <成員 id>] --confirm <確認碼>
@@ -262,17 +263,31 @@ function readDraft(draft, { consume }) {
   return text;
 }
 
+/** Everyone else now in a group chat, from LINE's member list; this connection may then tag any of them. */
+async function fetchMembers(conn, chatId) {
+  const id = requestId();
+  const waiting = conn.until(Object.assign((frame) => frame.type === "chat:members" && frame.requestId === id, { requestId: id }), 60_000);
+  conn.send({ type: "chat:members:get", requestId: id, chatId });
+  return (await waiting).members;
+}
+
 /**
- * The one member a draft tags: someone who spoke in this chat's last 100 messages (the service tags only those),
- * and the draft must hold "@" + the name LINE shows for them there. Fails (nothing sent) otherwise.
+ * The one member a draft tags: someone who spoke in this chat's last 100 messages, or else someone on the group's
+ * current member list (asked on this same connection, which is what lets the service tag them). The draft must
+ * hold "@" + the name LINE shows for them. Fails (nothing sent) otherwise.
  */
 async function resolveMention(conn, chatId, userId, text) {
   const id = requestId();
   const waiting = conn.until(Object.assign((frame) => frame.type === "history" && frame.requestId === id, { requestId: id }), 60_000);
   conn.send({ type: "history:fetch", requestId: id, chatId, limit: 100 });
   const spoke = (await waiting).messages.filter((message) => message.senderId === userId && message.senderName).at(-1);
-  if (!spoke) return { error: `要 tag 的成員 ${userId} 在這個聊天室最近 100 則裡沒有發過言，無法 tag。` };
-  const name = spoke.senderName;
+  let name = spoke?.senderName;
+  if (!name) {
+    let members;
+    try { members = await fetchMembers(conn, chatId); } catch (error) { return { error: `要 tag 的成員 ${userId} 在最近 100 則裡沒有發過言，也讀不到群組成員名單（${error.message}），無法 tag。` }; }
+    name = members.find((member) => member.userId === userId)?.displayName;
+    if (!name) return { error: `要 tag 的成員 ${userId} 不在這個聊天室的成員名單裡，無法 tag。` };
+  }
   const start = text.indexOf(`@${name}`);
   if (start < 0) return { error: `草稿裡要有「@${name}」（和 LINE 顯示的名稱一模一樣），才能 tag 這位成員。` };
   return { userId, name, start, end: start + 1 + name.length };
@@ -331,8 +346,8 @@ function requireChat(state, chatId) {
 }
 
 const [command, ...args] = process.argv.slice(2);
-if (!["chats", "history", "media", "send", "batch", "watch", "status", "login"].includes(command)) {
-  console.error("用法：node scripts/agent.mjs chats [關鍵字] | history <chatId> [筆數] | send <chatId> --file <草稿檔> [--reply <messageId>] [--mention <成員 id>] (--preview | --confirm <確認碼>) | batch --file <名單檔> --preview | batch --confirm <確認碼> [--only 1-15] [--skip 7] | watch [--important] | status | login <qr.png>");
+if (!["chats", "history", "members", "media", "send", "batch", "watch", "status", "login"].includes(command)) {
+  console.error("用法：node scripts/agent.mjs chats [關鍵字] | history <chatId> [筆數] | members <chatId> [關鍵字] | send <chatId> --file <草稿檔> [--reply <messageId>] [--mention <成員 id>] (--preview | --confirm <確認碼>) | batch --file <名單檔> --preview | batch --confirm <確認碼> [--only 1-15] [--skip 7] | watch [--important] | status | login <qr.png>");
   process.exit(2);
 }
 
@@ -406,6 +421,18 @@ try {
     const name = nameOf(state, chatId);
     const me = await myIdIn(connection, chatId);
     for (const message of page.messages) console.log(JSON.stringify(messageLine(message, name, me)));
+  } else if (command === "members") {
+    // Everyone else now in a group chat (not only who has spoken), to find the id for send --mention.
+    const [chatId, ...words] = args;
+    requireChat(state, chatId);
+    const keyword = words.join(" ").trim().toLowerCase();
+    let members;
+    try { members = await fetchMembers(connection, chatId); } catch (error) { fail(error.code === "CHAT_MEMBERS_UNSUPPORTED" ? "只有群組可以列出成員。" : `讀不到成員名單：${error.message}`); }
+    const chat = nameOf(state, chatId);
+    for (const member of members) {
+      if (keyword && !member.displayName.toLowerCase().includes(keyword)) continue;
+      console.log(JSON.stringify({ chatId, chat, userId: member.userId, name: member.displayName }));
+    }
   } else if (command === "media") {
     // A received photo, video or file, by the mediaId `history` shows; saved only under the temp folder, private.
     const [mediaId, out, ...extra] = args;
@@ -487,7 +514,8 @@ try {
       }
       let mentions;
       if (mentionId) {
-        // Read the chat again: the service tags only members it has seen speak, and a restart empties its memory.
+        // Read the chat again: the service tags only members it has seen speak or just listed for this connection,
+        // and a restart empties its memory.
         let mention;
         try { mention = await resolveMention(connection, chatId, mentionId, text); } catch (error) { mention = { error: error.message }; }
         if (mention.error) {

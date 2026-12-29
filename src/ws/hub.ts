@@ -97,6 +97,8 @@ const GENERIC = {
   REACT_FAILED: "無法送出回應，請稍後重試。",
   MEMBERSHIP_UNSUPPORTED: "這種聊天室沒有成員管理。",
   MEMBERSHIP_FAILED: "無法讀取成員身分，請稍後重試。",
+  CHAT_MEMBERS_UNSUPPORTED: "只有群組可以列出成員。",
+  CHAT_MEMBERS_FAILED: "無法讀取群組成員，請稍後重試。",
   MEMBER_REMOVE_UNSUPPORTED: "這種聊天室不支援這個操作。",
   MEMBER_REMOVE_FAILED: "無法移除這位成員，請稍後重試。",
   MESSAGE_DELETE_UNSUPPORTED: "只有社群可以刪除他人的訊息。",
@@ -128,6 +130,8 @@ export function createHub(options: HubOptions): Hub {
   const ownSquareSenders = new Map<string, string>();
   // Extra mention permission belongs only to the requesting bot and chat, never the shared message cache.
   const adminMentions = new WeakMap<WebSocket, Map<string, Set<string>>>();
+  // Pages: per chat, the members LINE's latest member list named for this connection; each may be tagged.
+  const memberMentions = new WeakMap<WebSocket, Map<string, Set<string>>>();
   // These plaintext secrets are account-local and never persisted, replayed or broadcast.
   const chatAdminTokens = new Map<string, { token: string; bytes: Buffer; createdAt: number }>();
   let chatAdminAccount: string | undefined;
@@ -413,6 +417,37 @@ export function createHub(options: HubOptions): Hub {
     }
   }
 
+  /**
+   * Pages only: everyone else in a group or multi-person chat, so someone who has never spoken there can be tagged.
+   * The list grants only this connection, only for this chat, and only until the next lookup or account change.
+   */
+  async function handleChatMembers(socket: WebSocket, frame: Record<string, unknown>): Promise<void> {
+    const parsed = parseChatRequest(frame);
+    if (!parsed.ok) return fail(socket, "INVALID_REQUEST", parsed.requestId);
+    const { requestId, chatId } = parsed.value;
+    const channel = store.channelOf(chatId);
+    if (login.state !== "ready" || !channel) return fail(socket, "UNKNOWN_CHAT", requestId);
+    let grants = memberMentions.get(socket);
+    if (!grants) memberMentions.set(socket, (grants = new Map()));
+    // As with admin lookups, a new lookup revokes the old grant at once, and only the newest result counts.
+    const members = new Set<string>();
+    grants.set(chatId, members);
+    if (channel.kind !== "group" && channel.kind !== "room") return fail(socket, "CHAT_MEMBERS_UNSUPPORTED", requestId);
+    const account = generation;
+    try {
+      const list = await provider.fetchChatMembers({ channelId: chatId, kind: channel.kind });
+      if (account !== generation || login.state !== "ready" || socket.readyState !== WebSocket.OPEN) return;
+      if (grants.get(chatId) !== members) return fail(socket, "CHAT_MEMBERS_FAILED", requestId);
+      const valid = list.filter((member) => /^u[0-9a-f]{32}$/.test(member.userId));
+      for (const member of valid) members.add(member.userId);
+      send(socket, { type: "chat:members", requestId, chatId, members: valid.map(({ userId, displayName }) => ({ userId, displayName })) });
+    } catch {
+      if (account !== generation || login.state !== "ready" || socket.readyState !== WebSocket.OPEN) return;
+      console.error("CHAT_MEMBERS_FAILED");
+      fail(socket, "CHAT_MEMBERS_FAILED", requestId);
+    }
+  }
+
   /** Pages and bots: this account's own standing in a group or OpenChat chat (whether it may manage members). */
   async function handleMembership(socket: WebSocket, frame: Record<string, unknown>, scope?: ReadonlySet<string>): Promise<void> {
     const parsed = parseChatRequest(frame);
@@ -579,13 +614,15 @@ export function createHub(options: HubOptions): Hub {
     if (scope && request.kind === "sticker") return fail(socket, "INVALID_REQUEST", request.requestId);
     const target = { channelId: request.chatId, kind: channel.kind };
     if (request.kind === "text") {
-      // Cached speakers remain taggable; a bot may also tag admins it just queried in this chat.
+      // Cached speakers remain taggable; a bot may also tag admins it just queried in this chat,
+      // and a page anyone its latest member list named in this chat.
       if (request.mentions.length > 0) {
         if (channel.kind === "user") return fail(socket, "INVALID_REQUEST", request.requestId);
         const admins = scope && channel.kind === "square" ? adminMentions.get(socket)?.get(request.chatId) : undefined;
+        const listed = !scope ? memberMentions.get(socket)?.get(request.chatId) : undefined;
         let missing: Set<string> | undefined;
         for (const { userId } of request.mentions) {
-          if (!admins?.has(userId)) (missing ??= new Set<string>()).add(userId);
+          if (!admins?.has(userId) && !listed?.has(userId)) (missing ??= new Set<string>()).add(userId);
         }
         if (missing) {
           for (const message of store.messagesOf(request.chatId)) {
@@ -886,6 +923,7 @@ export function createHub(options: HubOptions): Hub {
       ownSquareSenders.clear();
       chatAdminTokens.clear();
       for (const socket of botWss.clients) adminMentions.get(socket)?.clear();
+      for (const socket of wss.clients) memberMentions.get(socket)?.clear();
       status = "starting";
     }
     broadcastAll({ type: "auth:state", state });
@@ -1030,6 +1068,10 @@ export function createHub(options: HubOptions): Hub {
         case "chat:member:remove":
           if (!sendLimiter.allow()) fail(socket, "RATE_LIMITED", requestIdOf(frame as Record<string, unknown>));
           else void handleMemberRemove(socket, frame as Record<string, unknown>);
+          return;
+        case "chat:members:get":
+          if (!historyLimiter.allow()) fail(socket, "RATE_LIMITED", requestIdOf(frame as Record<string, unknown>));
+          else void handleChatMembers(socket, frame as Record<string, unknown>);
           return;
         case "chat:message:delete":
           if (!sendLimiter.allow()) fail(socket, "RATE_LIMITED", requestIdOf(frame as Record<string, unknown>));
