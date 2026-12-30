@@ -2,7 +2,13 @@
   "permissions": {
     "allow": [
       "mcp__Google_Drive__create_file",
-      "mcp__Google_Drive__trash_file"
+      "mcp__Google_Drive__trash_file",
+      "mcp__Google_Drive__search_files",
+      "mcp__Google_Drive__read_file_content",
+      "mcp__Google_Sheets__get_spreadsheet",
+      "mcp__Google_Sheets__get_values",
+      "mcp__Google_Sheets__copy_sheet_to_another_spreadsheet",
+      "mcp__Google_Sheets__update_spreadsheet"
     ],
     "deny": [
       "Read(./session.json)",
