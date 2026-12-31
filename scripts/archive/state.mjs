@@ -1,6 +1,6 @@
 // Backs up and restores the archive's settings, so a replaced cloud machine picks up where it left off.
 //
-//   backup <stageDir>   writes <stageDir>/line-assistant-state.json (config, rosters, Drive map) → {path, sha256, previous}
+//   backup <stageDir>   writes <stageDir>/line-assistant-state.json (config, rosters, Drive map, reply style) → {path, sha256, previous}
 //   saved <driveId>     remember the uploaded backup's Drive id (the next backup reports it as `previous` to trash)
 //   restore <file>      checks the file's own checksum, then writes the settings and the capture's autostart.sh
 //
@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { HOME, REPO, readJson, writeJson } from "./lib.mjs";
 
-const files = { config: "config.json", rosters: "rosters.json", map: "drive-map.json", last: "collect-last.json", deadlines: "deadlines.json" };
+const files = { config: "config.json", rosters: "rosters.json", map: "drive-map.json", last: "collect-last.json", deadlines: "deadlines.json", style: "style.json" };
 const sum = (body) => createHash("sha256").update(JSON.stringify(body)).digest("hex").slice(0, 16);
 const [cmd, arg] = process.argv.slice(2);
 const fail = (msg) => { console.log(JSON.stringify({ ok: false, error: msg })); process.exit(1); };
