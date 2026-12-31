@@ -35,9 +35,15 @@ export function grams(t) {
   return g;
 }
 
+// The user wants whole-number scores: 4.5 → 5, 3.9 → 4, 3.4 → 3 (half rounds up).
+export function roundRating(r) {
+  const n = Number(r);
+  return r === "" || r == null || !Number.isFinite(n) ? "" : String(Math.round(n));
+}
+
 export function ratingOf(t) {
   const m = /(?:評分|分數|星數|星星數)[^0-9★⭐]{0,6}(\d(?:\.\d)?)/.exec(t) ?? /(\d(?:\.\d)?)\s*(?:分|顆星|\/\s*5)/.exec(t);
-  if (m) return m[1];
+  if (m) return roundRating(m[1]);
   if (/^\s*五\s*分/.test(t)) return "5";
   const stars = (t.match(/[★⭐]/g) ?? []).length;
   return stars ? String(Math.min(stars, 5)) : "";

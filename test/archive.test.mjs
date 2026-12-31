@@ -48,13 +48,16 @@ test("back-to-back reviews of two products keep their own photos and ratings", (
     text("營養師-王小明", 26, `【好物】原味雞湯 ${LONG}`), text("營養師-王小明", 27, "五分"),
   ];
   const found = reviews(msgs);
-  assert.deepEqual(found.map((r) => [r.product, r.photos.length, r.rating]), [["【精華液】", 2, "4.8"], [PRODUCT, 1, "5"]]);
+  assert.deepEqual(found.map((r) => [r.product, r.photos.length, r.rating]), [["【精華液】", 2, "5"], [PRODUCT, 1, "5"]]);
 });
 
 test("ratings, photo names and the sheet layout", () => {
   assert.equal(ratingOf("5/5 很好喝"), "5");
   assert.equal(ratingOf("推薦星星數：⭐⭐⭐⭐"), "4");
   assert.equal(ratingOf("沒有分數"), "");
+  assert.equal(ratingOf("評分：3.9"), "4");
+  assert.equal(ratingOf("整體評分 3.4/5"), "3");
+  assert.equal(ratingOf("4.5顆星"), "5");
   assert.equal(photoTitle("2026-12-07T15:06:49Z", 2, ".jpg"), "line_oa_chat_261207_230649_group_2.jpg");
   const rows = sheetRows(PRODUCT, roster[PRODUCT].people, { 陳大華: ["陳大華", "好", "5", "已交照片"], 張三: ["張三", "讚", "4", "缺照片"] });
   assert.deepEqual(rows.slice(0, 3), [["", "", "", "體驗產品", PRODUCT], ["", "", "", "心得截稿日", "", "3位"], ["姓名", "心得", "評分", "備註"]]);
@@ -188,5 +191,5 @@ test("forwarded invitations and sign-ups are never reviews, even from someone on
     text("護理師-陳大華", 10, `想報名【好物】原味雞湯的體驗 ${LONG}`),
     text("藥師-林一二", 30, `原味雞湯 評分 4.5 ${LONG}`),
   ];
-  assert.deepEqual(reviews(msgs).map((r) => [r.name, r.rating]), [["林一二", "4.5"]]);
+  assert.deepEqual(reviews(msgs).map((r) => [r.name, r.rating]), [["林一二", "5"]]);
 });

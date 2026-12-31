@@ -23,7 +23,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { HOME, STORE, config, csvOf, grams, photoTitle, readJson, reviewTools, sheetRows, writeJson } from "./lib.mjs";
+import { HOME, STORE, config, csvOf, grams, photoTitle, readJson, reviewTools, roundRating, sheetRows, writeJson } from "./lib.mjs";
 
 const mapFile = path.join(HOME, "drive-map.json");
 const rosterFile = path.join(HOME, "rosters.json");
@@ -131,7 +131,7 @@ switch (cmd) {
         return { title, path: staged, sha256: sha(staged), mime: ph.file.endsWith(".png") ? "image/png" : ph.file.endsWith(".mp4") ? "video/mp4" : "image/jpeg" };
       });
       p.people.push({ dir, name: m.name, ...(was ? { was } : {}), onRoster: roster(m.product).some((r) => r[1] === m.name), folder: known?.people?.[m.name] ?? null, photos });
-      p.fill[m.name] = [m.name, m.text, m.rating, photos.length ? "已交照片" : "缺照片"];
+      p.fill[m.name] = [m.name, m.text, roundRating(m.rating), photos.length ? "已交照片" : "缺照片"];
     }
     const out = Object.values(products).map(({ fill, ...p }) => {
       // A new sheet gets every row. An existing one gets only the header's 「N位」 row and the new people's rows,
