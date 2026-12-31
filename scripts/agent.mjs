@@ -4,7 +4,7 @@
 // 不送已讀回報：用這個工具讀訊息，對方不會看到「已讀」。
 //
 //   node scripts/agent.mjs chats [關鍵字]              列出聊天室（id、種類、未讀、名稱），依最近活動排序
-//   node scripts/agent.mjs history <chatId> [筆數]     讀最近的訊息（預設 20、最多 100），舊到新
+//   node scripts/agent.mjs history <chatId> [筆數]     讀最近的訊息（預設 20、最多 1000，每頁 100 往前翻），舊到新
 //   node scripts/agent.mjs members <chatId> [關鍵字]    群組現在的成員（不只發過言的人）：userId 與 LINE 顯示的名稱，給 send --mention 用
 //   node scripts/agent.mjs send <chatId> --file <草稿檔> [--reply <messageId>] [--mention <成員 id>] --preview
 //                                                     發送前的預覽：聊天室、種類、被回覆的訊息與草稿全文，外加確認碼；不送出、不刪檔
@@ -39,6 +39,7 @@ process.chdir(root);
 const argPath = (path) => resolve(invokedFrom, path);
 
 const WAIT_MS = 15_000;
+const MAX_HISTORY = 1000; // a chat's last 1000 messages at most: 10 pages of LINE's 100
 const WILDCARD = { "0.0.0.0": "127.0.0.1", "::": "::1" };
 
 function fail(message) {
@@ -345,6 +346,30 @@ function requireChat(state, chatId) {
   if (!state.channels.some((channel) => channel.channelId === chatId)) fail(`找不到聊天室 ${chatId}（先用 chats 查）。`);
 }
 
+/**
+ * A chat's last `limit` messages (up to MAX_HISTORY), oldest first. LINE answers at most 100 a page,
+ * so this walks back page by page from the oldest one's cursor; `stop` ends the walk early once a page
+ * holds what the caller looks for. Every page also puts its messages in the service's memory.
+ */
+async function recentMessages(conn, chatId, limit, { stop, timeout = 60_000 } = {}) {
+  const messages = [];
+  const seen = new Set();
+  let before;
+  while (messages.length < limit) {
+    const id = requestId();
+    const waiting = conn.until(Object.assign((frame) => frame.type === "history" && frame.requestId === id, { requestId: id }), timeout);
+    conn.send({ type: "history:fetch", requestId: id, chatId, limit: Math.min(100, limit - messages.length), ...(before ? { before } : {}) });
+    const page = await waiting;
+    const fresh = page.messages.filter((message) => !seen.has(message.messageId));
+    for (const message of fresh) seen.add(message.messageId);
+    messages.unshift(...fresh);
+    if (stop?.(fresh) || !page.hasMore || !page.cursor || !fresh.length) break;
+    before = page.cursor;
+    await sleep(150); // the service allows 10 history requests a second per connection
+  }
+  return messages.slice(-limit);
+}
+
 const [command, ...args] = process.argv.slice(2);
 if (!["chats", "history", "members", "media", "send", "batch", "watch", "status", "login"].includes(command)) {
   console.error("用法：node scripts/agent.mjs chats [關鍵字] | history <chatId> [筆數] | members <chatId> [關鍵字] | send <chatId> --file <草稿檔> [--reply <messageId>] [--mention <成員 id>] (--preview | --confirm <確認碼>) | batch --file <名單檔> --preview | batch --confirm <確認碼> [--only 1-15] [--skip 7] | watch [--important] | status | login <qr.png>");
@@ -413,14 +438,11 @@ try {
   } else if (command === "history") {
     const [chatId, count] = args;
     requireChat(state, chatId);
-    const limit = Math.min(100, Math.max(1, Number.parseInt(count ?? "20", 10) || 20));
-    const id = requestId();
-    const waiting = connection.until(Object.assign((frame) => frame.type === "history" && frame.requestId === id, { requestId: id }), 60_000);
-    connection.send({ type: "history:fetch", requestId: id, chatId, limit });
-    const page = await waiting;
+    const limit = Math.min(MAX_HISTORY, Math.max(1, Number.parseInt(count ?? "20", 10) || 20));
+    const messages = await recentMessages(connection, chatId, limit);
     const name = nameOf(state, chatId);
     const me = await myIdIn(connection, chatId);
-    for (const message of page.messages) console.log(JSON.stringify(messageLine(message, name, me)));
+    for (const message of messages.slice(-limit)) console.log(JSON.stringify(messageLine(message, name, me)));
   } else if (command === "members") {
     // Everyone else now in a group chat (not only who has spoken), to find the id for send --mention.
     const [chatId, ...words] = args;
@@ -474,11 +496,9 @@ try {
       if (text.length > config.limits.textMaxLength) fail(`草稿有 ${text.length} 字，超過上限 ${config.limits.textMaxLength}；請縮短。`);
       let replied;
       if (replyTo) {
-        const id = requestId();
-        const waiting = connection.until(Object.assign((frame) => frame.type === "history" && frame.requestId === id, { requestId: id }), 60_000);
-        connection.send({ type: "history:fetch", requestId: id, chatId, limit: 100 });
-        const found = (await waiting).messages.find((message) => message.messageId === replyTo);
-        if (!found) fail(`在這個聊天室最近 100 則裡找不到要回覆的訊息 ${replyTo}。`);
+        const isTarget = (message) => message.messageId === replyTo;
+        const found = (await recentMessages(connection, chatId, MAX_HISTORY, { stop: (page) => page.some(isTarget) })).find(isTarget);
+        if (!found) fail(`在這個聊天室最近 ${MAX_HISTORY} 則裡找不到要回覆的訊息 ${replyTo}。`);
         replied = { messageId: replyTo, from: found.senderName, text: found.text?.slice(0, 80) ?? found.contentType };
       }
       let mention;
@@ -499,16 +519,14 @@ try {
       if (!redeemConfirm(options.confirm, chatId, replyTo, text, mentionId)) fail("確認碼無效：已經用過，或聊天室、回覆對象、tag 對象、草稿內容和預覽時不同。草稿檔已刪除，重新寫草稿並 --preview 給使用者確認。");
       if (replyTo) {
         // The service replies only to messages it holds in memory, and a restart (VM resume) empties it: show it the chat again.
-        const id = requestId();
-        const waiting = connection.until(Object.assign((frame) => frame.type === "history" && frame.requestId === id, { requestId: id }), 30_000);
-        connection.send({ type: "history:fetch", requestId: id, chatId, limit: 100 });
-        let page;
-        try { page = await waiting; } catch (error) {
+        const isTarget = (message) => message.messageId === replyTo;
+        let recent;
+        try { recent = await recentMessages(connection, chatId, MAX_HISTORY, { stop: (page) => page.some(isTarget), timeout: 30_000 }); } catch (error) {
           console.log(JSON.stringify({ sent: false, chatId, chat: nameOf(state, chatId), replyTo, text, error: error.message, note: "送出前重讀聊天室失敗，沒有送出。告訴使用者，稍後從預覽重來" }));
           process.exit(1);
         }
-        if (!page.messages.some((message) => message.messageId === replyTo)) {
-          console.log(JSON.stringify({ sent: false, chatId, chat: nameOf(state, chatId), replyTo, text, note: "要回覆的訊息已不在這個聊天室最近 100 則裡，沒有送出。告訴使用者，問要不要改成不回覆直接送" }));
+        if (!recent.some(isTarget)) {
+          console.log(JSON.stringify({ sent: false, chatId, chat: nameOf(state, chatId), replyTo, text, note: `要回覆的訊息已不在這個聊天室最近 ${MAX_HISTORY} 則裡，沒有送出。告訴使用者，問要不要改成不回覆直接送` }));
           process.exit(1);
         }
       }

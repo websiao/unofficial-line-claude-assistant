@@ -8,7 +8,7 @@
 |---|---|
 | `status` | 是否已登入、帳號名稱、聊天室數 |
 | `chats [關鍵字]` | 找聊天室（`chatId`、種類、未讀、名稱、最後一則預覽），依最近活動排序 |
-| `history <chatId> [筆數]` | 讀最近訊息（預設 20、最多 100），舊到新 |
+| `history <chatId> [筆數]` | 讀最近訊息（預設 20、最多 1000），舊到新。LINE 只留得到約兩週內的訊息，實際可能比要求的少 |
 | `members <chatId> [關鍵字]` | 群組現在的所有成員（不只發過言的人）：`userId` 與 LINE 顯示的名稱 `name`，給 `send --mention` 用；只限群組 |
 | `media <mediaId> <存檔路徑>` | 下載收到的照片／影片／檔案（`history` 輸出的 `mediaId`），只能存到 `/tmp`（權限 600）；內容不進 repo |
 | `send <chatId> --file <草稿檔> [--reply <messageId>] [--mention <成員 id>] --preview` | 發送前的預覽：聊天室、`kind`、被回覆的訊息、tag 對象 `mention`、草稿全文與確認碼 `confirm`；不送出。`--mention` 要 tag 的人可以是最近 100 則的發言者（`history` 的 `senderId`），或群組成員名單裡的任何人（`members` 的 `userId`，沒發過言也可以），草稿裡要有「@」加他在 LINE 顯示的名稱 |
