@@ -32,6 +32,11 @@ export type ServerFrame =
   | ({ type: "chat:admins"; requestId: string; chatId: string } & ChatAdmins)
   /** Pages only: everyone else now in the group or multi-person chat; each may then be tagged by this page. */
   | { type: "chat:members"; requestId: string; chatId: string; members: ChatMember[] }
+  /**
+   * Pages only: the photos of the album upload or group note a POSTNOTIFICATION message announced, as `/media/`
+   * ids (`post-<messageId>-<n>`), plus the note's text.
+   */
+  | { type: "post:photos"; requestId: string; chatId: string; messageId: string; kind: "album" | "note"; text?: string; photos: { mediaId: string; width?: number; height?: number }[] }
   /** Answer to `chat:membership:get`: this account's own standing in a group or OpenChat chat. */
   | ({ type: "chat:membership"; requestId: string; chatId: string } & ChatMembership)
   /** LINE accepted the removal; `block` says the OpenChat member was also banned from rejoining. */
@@ -78,6 +83,8 @@ export type ClientFrame =
   | { type: "chat:membership:get"; requestId: string; chatId: string }
   /** Pages only; groups and multi-person chats. */
   | { type: "chat:members:get"; requestId: string; chatId: string }
+  /** Pages only; groups only, for a POSTNOTIFICATION message this service has shown. */
+  | { type: "post:photos:get"; requestId: string; chatId: string; messageId: string }
   /**
    * Removes another member of a group or OpenChat chat (LINE decides whether this account may).
    * `block` (OpenChat only) also bans the member from rejoining the community.

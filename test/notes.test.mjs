@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { listedNotes, noteFailureReason, noteTarget, noteText } from "../dist/line/notes.js";
+import { ALBUM_UPLOAD_WINDOW_MS, albumPage, albumTarget, albumUpload, listedNotes, notePost, noteFailureReason, noteTarget, noteText } from "../dist/line/notes.js";
 
 const GROUP = `c${"a".repeat(32)}`;
 const SQUARE = "s1234567890abc";
@@ -77,4 +77,58 @@ test("a failure reason keeps this service's codes and hides anything else LINE o
   assert.equal(noteFailureReason(new Error('NOTE_REFUSED code=403 message="a\nb"')), 'NOTE_REFUSED code=403 message="a b"');
   assert.equal(noteFailureReason(new TypeError("fetch failed: token=secret")), "LINE_ERROR name=TypeError");
   assert.equal(noteFailureReason("weird"), "LINE_ERROR name=string");
+});
+
+const SENDER = `u${"b".repeat(32)}`;
+const OID = (n) => `${String(n).repeat(32).slice(0, 32)}.12345678`;
+const albumMeta = (extra = {}) => ({
+  serviceType: "AB", albumName: "照片",
+  postEndUrl: `line://group/home/albums/album?albumId=5000000000000000001&homeId=${GROUP}&albumIdV2=5000000000000000001`,
+  previewMedias: JSON.stringify([{ svc: "album", sid: "a", mediaOid: OID(1), mediaType: "I" }, { svc: "album", sid: "a", mediaOid: "../x", mediaType: "I" }, { svc: "other", sid: "a", mediaOid: OID(2), mediaType: "I" }]),
+  ...extra,
+});
+
+test("album upload notifications name the album of their own group and its previewed photos", () => {
+  assert.deepEqual(albumTarget(albumMeta(), GROUP), { albumId: "5000000000000000001", preview: [OID(1)] });
+  assert.deepEqual(albumTarget(albumMeta({ previewMedias: "not json" }), GROUP), { albumId: "5000000000000000001", preview: [] });
+  for (const [metadata, chat] of [
+    [albumMeta(), `c${"f".repeat(32)}`],
+    [albumMeta({ serviceType: "GB" }), GROUP],
+    [albumMeta({ postEndUrl: `line://group/home/albums/album?albumId=abc&homeId=${GROUP}` }), GROUP],
+    [albumMeta({ postEndUrl: `https://evil.example/R/group/home/albums/album?albumId=1&homeId=${GROUP}` }), GROUP],
+    [albumMeta({ postEndUrl: `line://group/home/posts/post?albumId=1&homeId=${GROUP}` }), GROUP],
+    [albumMeta(), SQUARE],
+    [undefined, GROUP],
+  ]) assert.equal(albumTarget(metadata, chat), undefined);
+});
+
+test("an album upload is the photos its sender added around the notification, plus the preview", () => {
+  const at = 1_798_806_126_000;
+  const photo = (n, addedBy, addedAt, extra = {}) => ({ photoId: String(n), obsResourceId: { svc: "album", sid: "a", oid: OID(n) }, resourceType: "IMAGE", createUserMid: addedBy, createTime: addedAt, width: 1774, height: 2364, ...extra });
+  const page = albumPage({ code: 0, result: { hasMore: true, nextCursor: "v1_1", photos: [
+    photo(3, SENDER, at - 100),
+    photo(4, SENDER, at - ALBUM_UPLOAD_WINDOW_MS - 1),
+    photo(5, `u${"c".repeat(32)}`, at),
+    photo(1, `u${"c".repeat(32)}`, at - 86_400_000),
+    photo(6, SENDER, at, { resourceType: "VIDEO" }),
+    photo(7, SENDER, at, { obsResourceId: { svc: "album", sid: "a", oid: "../../x" } }),
+  ] } });
+  assert.equal(page.nextCursor, "v1_1");
+  assert.deepEqual(albumUpload([page, page], { albumId: "1", preview: [OID(1)] }, SENDER, at).map((p) => p.oid), [OID(3), OID(1)]);
+  assert.deepEqual(albumUpload([page], { albumId: "1", preview: [] }, SENDER, at)[0], { oid: OID(3), width: 1774, height: 2364 });
+  assert.throws(() => albumPage({ code: 500, result: null }), /NOTE_REFUSED/);
+  assert.throws(() => albumPage({ code: 0, result: {} }), /NOTE_INVALID_ALBUM/);
+});
+
+test("a group note from the note service gives its text and privnote photos only", () => {
+  const response = (media, postId = "1100000000000000002") => ({ code: 0, result: { feed: { post: {
+    postInfo: { postId, homeId: GROUP },
+    contents: { text: "心得全文\n評分：4", media },
+  } } } });
+  const photo = (oid, extra = {}) => ({ type: "PHOTO", serviceName: "privnote", obsNamespace: "post", objectId: oid, width: 1108, height: 1477, ...extra });
+  assert.deepEqual(notePost(response([photo("bm90ZXBob3Rv"), photo("vid", { type: "VIDEO" }), photo("x", { serviceName: "myhome" }), photo("../x")]), "1100000000000000002"), {
+    text: "心得全文\n評分：4", photos: [{ oid: "bm90ZXBob3Rv", width: 1108, height: 1477 }],
+  });
+  assert.deepEqual(notePost(response(undefined), "1100000000000000002").photos, []);
+  assert.throws(() => notePost(response([], "999"), "1100000000000000002"), /NOTE_INVALID_RESPONSE/);
 });

@@ -24,6 +24,8 @@ export interface MediaSource {
   fetchMessageMedia(messageId: string): Promise<MediaBytes | undefined>;
   /** A file attached to a message the adapter has seen, served only as a download. */
   fetchMessageFile(messageId: string): Promise<MediaBytes | undefined>;
+  /** A photo of an album upload or note that the adapter listed (`post-<messageId>-<n>`). */
+  fetchPostPhoto(mediaId: string): Promise<MediaBytes | undefined>;
 }
 
 const STICKER_ID = /^sticker-(\d{1,12})(-a)?$/;
@@ -33,6 +35,7 @@ const EMOJI_ID = /^emoji-([0-9a-f]{24})-(\d{1,4})$/;
 const AVATAR_ID = /^avatar(full)?-([po])-([A-Za-z0-9_-]{8,200})$/;
 const MESSAGE_ID = /^msg-(\d{1,24})$/;
 const FILE_ID = /^file-(\d{1,24})$/;
+const POST_PHOTO_ID = /^post-\d{1,24}-\d{1,3}$/;
 
 /** Maps the hash LINE reports for a picture to the id the browser may request. */
 export function avatarMediaId(host: AvatarHost, hash: string | undefined): string | undefined {
@@ -43,7 +46,7 @@ export function avatarMediaId(host: AvatarHost, hash: string | undefined): strin
 
 /** Media ids that the server is willing to resolve; anything else is rejected before any lookup. */
 export function isMediaId(id: string): boolean {
-  return STICKER_ID.test(id) || STICKER_PACK_ID.test(id) || EMOJI_ID.test(id) || AVATAR_ID.test(id) || MESSAGE_ID.test(id) || FILE_ID.test(id);
+  return STICKER_ID.test(id) || STICKER_PACK_ID.test(id) || EMOJI_ID.test(id) || AVATAR_ID.test(id) || MESSAGE_ID.test(id) || FILE_ID.test(id) || POST_PHOTO_ID.test(id);
 }
 
 const MAX_ACTIVE_DOWNLOADS = 4;
@@ -129,6 +132,7 @@ export class MediaService {
     if (avatar) return this.source.fetchAvatar(avatar[2] === "p" ? "profile" : "obs", avatar[3]!, avatar[1] !== undefined);
     const file = FILE_ID.exec(id);
     if (file) return this.source.fetchMessageFile(file[1]!);
+    if (POST_PHOTO_ID.test(id)) return this.source.fetchPostPhoto(id);
     return this.source.fetchMessageMedia(MESSAGE_ID.exec(id)![1]!);
   }
 

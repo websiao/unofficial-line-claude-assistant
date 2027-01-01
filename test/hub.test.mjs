@@ -136,6 +136,16 @@ class FakeProvider {
     if (channel.kind === "group") return { memberId: "u-me" };
     return { memberId: this.ownMemberId, ...(this.membershipRole ? { role: this.membershipRole } : {}) };
   }
+  postPhotos = { kind: "note", text: "記事本全文", photos: [{ mediaId: "post-1-1", width: 10, height: 20 }] };
+  postPhotosError = undefined;
+  async fetchPostPhotos(channel, messageId) {
+    this.calls.push(["postPhotos", channel, messageId]);
+    if (this.postPhotosError) throw this.postPhotosError;
+    return this.postPhotos;
+  }
+  async fetchPostPhoto() {
+    return undefined;
+  }
   chatMembers = [];
   chatMembersError = undefined;
   async fetchChatMembers(channel) {
@@ -2811,4 +2821,24 @@ test("a late sender detail reaches pages as message:edit without an edited mark;
   await env.page.until((frame) => frame.type === "pong");
   assert.equal(bot.frames.filter((frame) => frame.type === "message:edit").length, 0, "bots never see sender-only edits");
   assert.equal(env.page.frames.filter((frame) => frame.type === "message:edit").length, 1, "identical, unknown and taken-back messages send nothing");
+});
+
+test("pages read the photos behind a group's album or note notification; bots cannot", async (t) => {
+  const env = await memberEnv(t);
+  assert.deepEqual(await env.ask(env.page, "post:photos:get", { chatId: CHAT, messageId: "123" }), {
+    type: "post:photos", requestId: "member-1", chatId: CHAT, messageId: "123", kind: "note", text: "記事本全文", photos: [{ mediaId: "post-1-1", width: 10, height: 20 }],
+  });
+  assert.deepEqual(env.provider.calls.find(([kind]) => kind === "postPhotos"), ["postPhotos", { channelId: CHAT, kind: "group" }, "123"]);
+  assert.equal((await env.ask(env.page, "post:photos:get", { chatId: CHAT, messageId: "../1" })).code, "INVALID_REQUEST");
+  assert.equal((await env.ask(env.page, "post:photos:get", { chatId: SQUARE, messageId: "123" })).code, "POST_PHOTOS_UNSUPPORTED");
+  env.provider.postPhotosError = new Error("POST_PHOTOS_UNKNOWN");
+  assert.equal((await env.ask(env.page, "post:photos:get", { chatId: CHAT, messageId: "124" })).code, "POST_PHOTOS_UNSUPPORTED");
+  env.provider.postPhotosError = new Error("secret-detail");
+  const failed = await env.ask(env.page, "post:photos:get", { chatId: CHAT, messageId: "125" });
+  assert.equal(failed.code, "POST_PHOTOS_FAILED");
+  assert.ok(!JSON.stringify(failed).includes("secret-detail"));
+
+  const bot = await env.open();
+  bot.socket.send(JSON.stringify({ type: "post:photos:get", requestId: "b1", chatId: CHAT, messageId: "123" }));
+  assert.equal((await bot.until((frame) => frame.type === "error")).code, "UNKNOWN_TYPE");
 });

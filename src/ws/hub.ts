@@ -99,6 +99,8 @@ const GENERIC = {
   MEMBERSHIP_FAILED: "無法讀取成員身分，請稍後重試。",
   CHAT_MEMBERS_UNSUPPORTED: "只有群組可以列出成員。",
   CHAT_MEMBERS_FAILED: "無法讀取群組成員，請稍後重試。",
+  POST_PHOTOS_UNSUPPORTED: "這則訊息不是群組的相簿或記事本通知，或服務還沒顯示過它。",
+  POST_PHOTOS_FAILED: "無法讀取相簿或記事本的照片，請稍後重試。",
   MEMBER_REMOVE_UNSUPPORTED: "這種聊天室不支援這個操作。",
   MEMBER_REMOVE_FAILED: "無法移除這位成員，請稍後重試。",
   MESSAGE_DELETE_UNSUPPORTED: "只有社群可以刪除他人的訊息。",
@@ -445,6 +447,27 @@ export function createHub(options: HubOptions): Hub {
       if (account !== generation || login.state !== "ready" || socket.readyState !== WebSocket.OPEN) return;
       console.error("CHAT_MEMBERS_FAILED");
       fail(socket, "CHAT_MEMBERS_FAILED", requestId);
+    }
+  }
+
+  /** Pages only: the photos (and a note's text) behind an album or note notification this service has shown. */
+  async function handlePostPhotos(socket: WebSocket, frame: Record<string, unknown>): Promise<void> {
+    const parsed = parseMessageRequest(frame);
+    if (!parsed.ok) return fail(socket, "INVALID_REQUEST", parsed.requestId);
+    const { requestId, chatId, messageId } = parsed.value;
+    const channel = store.channelOf(chatId);
+    if (login.state !== "ready" || !channel) return fail(socket, "UNKNOWN_CHAT", requestId);
+    if (channel.kind !== "group" && channel.kind !== "room") return fail(socket, "POST_PHOTOS_UNSUPPORTED", requestId);
+    const account = generation;
+    try {
+      const found = await provider.fetchPostPhotos({ channelId: chatId, kind: channel.kind }, messageId);
+      if (account !== generation || login.state !== "ready" || socket.readyState !== WebSocket.OPEN) return;
+      send(socket, { type: "post:photos", requestId, chatId, messageId, ...found });
+    } catch (error) {
+      if (account !== generation || login.state !== "ready" || socket.readyState !== WebSocket.OPEN) return;
+      if (error instanceof Error && (error.message === "POST_PHOTOS_UNKNOWN" || error.message === "POST_PHOTOS_UNSUPPORTED")) return fail(socket, "POST_PHOTOS_UNSUPPORTED", requestId);
+      console.error(`POST_PHOTOS_FAILED ${noteFailureReason(error)}`);
+      fail(socket, "POST_PHOTOS_FAILED", requestId);
     }
   }
 
@@ -1076,6 +1099,10 @@ export function createHub(options: HubOptions): Hub {
         case "chat:message:delete":
           if (!sendLimiter.allow()) fail(socket, "RATE_LIMITED", requestIdOf(frame as Record<string, unknown>));
           else void handleMessageDelete(socket, frame as Record<string, unknown>);
+          return;
+        case "post:photos:get":
+          if (!historyLimiter.allow()) fail(socket, "RATE_LIMITED", requestIdOf(frame as Record<string, unknown>));
+          else void handlePostPhotos(socket, frame as Record<string, unknown>);
           return;
         case "chat:read":
           // Silent on purpose (see handleChatRead); the shared limiter keeps a script from hammering LINE.

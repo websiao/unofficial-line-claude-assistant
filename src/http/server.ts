@@ -215,7 +215,7 @@ export function createWebServer(config: Config, webRoot: string, media: MediaSer
         }
         // Sticker and avatar bytes are immutable per id; received message media and files are private
         // content and must not linger in the browser cache (the server-side LRU already avoids refetching).
-        const cacheControl = id.startsWith("msg-") || id.startsWith("file-") ? "private, no-store" : "private, max-age=86400";
+        const cacheControl = id.startsWith("msg-") || id.startsWith("file-") || id.startsWith("post-") ? "private, no-store" : "private, max-age=86400";
         const length = found.bytes.length;
         const range = byteRange(request.headers.range, length);
         // Files are whatever the sender chose (HTML, SVG, scripts): always a download, never rendered here.

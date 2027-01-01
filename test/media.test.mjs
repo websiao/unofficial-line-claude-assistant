@@ -18,6 +18,10 @@ function source(sizes = {}) {
       calls.push([host, hash]);
       return png(sizes[hash] ?? 10);
     },
+    async fetchPostPhoto(id) {
+      calls.push(["post", id]);
+      return png(sizes[id] ?? 10);
+    },
     async fetchMessageMedia(id) {
       calls.push(["msg", id]);
       return png(sizes[id] ?? 10);
@@ -457,4 +461,13 @@ test("pending uploads are bounded by size as well as count, oldest dropped first
   assert.equal(media.getUpload(first, 0), undefined, "a third 100 MB video pushes the oldest out");
   assert.ok(media.getUpload(second, 0));
   assert.equal(media.getUpload(second, 11 * 60 * 1000), undefined, "and anything expires after ten minutes");
+});
+
+test("album and note photo ids are resolvable only in their own shape and reach fetchPostPhoto", async () => {
+  const upstream = source();
+  const media = new MediaService(1000, upstream);
+  for (const bad of ["post-", "post-1", "post-1-", "post-a-1", "post-1-1234", `post-${"1".repeat(25)}-1`, "post-1-1/x"]) assert.equal(isMediaId(bad), false, bad);
+  assert.equal(isMediaId("post-600000000000000003-3"), true);
+  assert.ok(await media.get("post-600000000000000003-3"));
+  assert.deepEqual(upstream.calls, [["post", "post-600000000000000003-3"]]);
 });

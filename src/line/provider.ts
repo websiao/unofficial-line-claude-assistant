@@ -12,7 +12,7 @@ import { parseCheckedOperation, parseReadOperation, parseReadRanges, parseUnsend
 import { parseOwnedProducts, parsePackageMeta, type PackageMeta } from "./stickers.js";
 import { chatEventMids, chatEventText, isChatEvent } from "./chatEvent.js";
 import { contentTypeName, messageCard } from "./cards.js";
-import { listedNotes, noteFailureReason, noteTarget, noteText, SQUARE_HOME, type ListedNote, type NoteTarget } from "./notes.js";
+import { albumPage, albumTarget, albumUpload, listedNotes, noteFailureReason, notePost, noteTarget, noteText, SQUARE_HOME, type AlbumPage, type AlbumTarget, type ListedNote, type NoteTarget, type PostPhoto } from "./notes.js";
 import { isEmptySquareStatus, squareReactions, talkReactions } from "./reactions.js";
 import { SessionStorage } from "./session.js";
 
@@ -132,6 +132,13 @@ export interface LineProvider {
    */
   fetchNoteText(channel: ChannelRef, messageId: string): Promise<string>;
   /**
+   * The photos of an album upload or a group note that a message seen here announced (POSTNOTIFICATION), each as a
+   * `post-<messageId>-<n>` media id for fetchPostPhoto, plus the note's full text. Groups only.
+   */
+  fetchPostPhotos(channel: ChannelRef, messageId: string): Promise<PostPhotos>;
+  /** One photo listed by fetchPostPhotos; undefined when unknown, too large or not an image. */
+  fetchPostPhoto(mediaId: string): Promise<MediaBytes | undefined>;
+  /**
    * OpenChat chats whose member joins are reported (onMemberJoined). Replaces the previous set;
    * joins that happened before a chat is watched are never reported.
    */
@@ -216,6 +223,23 @@ const MAX_MEDIA_ORIGINS = 500;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
 const DEFAULT_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 const MAX_NOTE_ORIGINS = 100;
+const MAX_ALBUM_ORIGINS = 100;
+const MAX_POST_PHOTO_ORIGINS = 500;
+// Album uploads are found in the newest pages of the album's photo list (100 a page).
+const MAX_ALBUM_PAGES = 3;
+// LINE's note service (group notes, 記事本): the channel its token is issued for and where it answers.
+// Measured on a real account; the older `/mh/api/v57/post/get.json` linejs uses answers group notes with code 500.
+const NOTE_CHANNEL_ID = "1655599932";
+const NOTE_POST_PATH = "/ext/note/nt/api/v57/post/get.json";
+const NOTE_PHOTO_URL = "https://obs.line-scdn.net/r/privnote/post/";
+const MAX_NOTE_RESPONSE_CHARS = 2_000_000;
+
+/** What fetchPostPhotos found: an album upload or a group note, its photos as media ids, and a note's text. */
+export interface PostPhotos {
+  kind: "album" | "note";
+  text?: string;
+  photos: { mediaId: string; width?: number; height?: number }[];
+}
 const NOTE_TIMEOUT_MS = 15_000;
 // A burst of notes behind one status change: only the newest few are fetched.
 const MAX_NOTES_PER_STATUS = 5;
@@ -319,6 +343,12 @@ export class EvexLineProvider implements LineProvider {
   private mediaOrigins = new Map<string, { raw: LineMessage; square: boolean }>();
   // Note notifications seen here, so only notes LINE itself announced can be fetched.
   private noteOrigins = new Map<string, NoteTarget & { chatId: string }>();
+  // Album upload notifications seen here (groups), with who sent them and when, so only announced uploads are read.
+  private albumOrigins = new Map<string, AlbumTarget & { chatId: string; senderId: string; createdAt: number }>();
+  // Photos fetchPostPhotos listed, by media id: only these may be downloaded.
+  private postPhotoOrigins = new Map<string, { kind: "album" | "note"; chatId: string; albumId?: string; oid: string }>();
+  // The note service's channel token, per signed-in client (issued on first use, dropped when a request fails).
+  private noteTokens = new WeakMap<Client, Promise<string>>();
   private previewDecrypts = new Map<string, { raw: LineMessage; undecryptable: boolean }>();
   // E2EE messages linejs could not decrypt; they stay ciphertext and become placeholders.
   private undecryptable = new WeakSet<LineMessage>();
@@ -928,6 +958,9 @@ export class EvexLineProvider implements LineProvider {
     const parsed = isText ? undefined : messageCard(contentType, fields.metadata, fields.location);
     const card = parsed?.kind === "file" && fileId ? { ...parsed, fileId } : parsed;
     if (card?.kind === "note" && fields.rememberNote) this.rememberNote(String(fields.id), fields.channelId, fields.metadata);
+    if (contentType === "POSTNOTIFICATION" && fields.rememberNote && (fields.channelKind === "group" || fields.channelKind === "room")) {
+      this.rememberAlbum(String(fields.id), fields.channelId, fields.senderId, created, fields.metadata);
+    }
     const profile = this.profiles.get(fields.senderId);
     return {
       messageId: String(fields.id),
@@ -961,6 +994,14 @@ export class EvexLineProvider implements LineProvider {
       + ` service=${short(metadata.serviceType)} locKey=${short(metadata.locKey)} url=${short(metadata.postEndUrl)}`
       + ` keys=${JSON.stringify(Object.keys(metadata).slice(0, 40).join(","))} textLength=${typeof metadata.text === "string" ? metadata.text.length : "-"}`
       + ` parsed=${noteTarget(metadata) ? "yes" : "no"}`);
+  }
+
+  private rememberAlbum(messageId: string, chatId: string, senderId: string, createdAt: number, metadata: Record<string, string> | undefined): void {
+    const target = albumTarget(metadata, chatId);
+    if (!target || !/^\d{1,24}$/.test(messageId) || !/^u[0-9a-f]{32}$/.test(senderId) || !Number.isSafeInteger(createdAt) || createdAt <= 0) return;
+    this.albumOrigins.delete(messageId);
+    this.albumOrigins.set(messageId, { ...target, chatId, senderId, createdAt });
+    if (this.albumOrigins.size > MAX_ALBUM_ORIGINS) this.albumOrigins.delete(this.albumOrigins.keys().next().value!);
   }
 
   private rememberNote(messageId: string, chatId: string, metadata: Record<string, string> | undefined): void {
@@ -1466,10 +1507,130 @@ export class EvexLineProvider implements LineProvider {
       // An SN link names a community: only the community this chat belongs to may be read.
       const community = await this.noteRequest(client, () => client.base.square.getSquareChat({ squareChatMid: channel.channelId }), (response) => response?.squareChat?.squareMid, false);
       if (community !== homeId) throw new Error("NOTE_HOME_MISMATCH");
-    } else if (channel.kind !== "group" || homeId !== channel.channelId) {
+    } else if ((channel.kind !== "group" && channel.kind !== "room") || homeId !== channel.channelId) {
       throw new Error("NOTE_HOME_MISMATCH");
+    } else {
+      return (await this.groupNote(client, homeId, postId)).text;
     }
     return this.noteRequest(client, () => client.base.timeline.getPost({ homeId, postId }), (response) => noteText(response, postId));
+  }
+
+  /** A group note from LINE's note service: its text and photos. */
+  private async groupNote(client: Client, homeId: string, postId: string): Promise<{ text: string; photos: PostPhoto[] }> {
+    const { base } = client;
+    const token = await this.noteToken(client);
+    const params = new URLSearchParams({ homeId, postId });
+    try {
+      return await this.noteRequest(client, async () => {
+        const response = await base.fetch(`https://${base.request.endpoint}${NOTE_POST_PATH}?${params}`, {
+          headers: this.noteHeaders(client, token),
+          signal: AbortSignal.timeout(NOTE_TIMEOUT_MS),
+          redirect: "error",
+        });
+        if (!response.ok) {
+          await discardResponse(response);
+          throw new Error("NOTE_HTTP_FAILED");
+        }
+        return JSON.parse(await readResponseText(response, MAX_NOTE_RESPONSE_CHARS)) as unknown;
+      }, (response) => notePost(response, postId), false);
+    } catch (error) {
+      this.noteTokens.delete(client);
+      throw error;
+    }
+  }
+
+  private noteToken(client: Client): Promise<string> {
+    let token = this.noteTokens.get(client);
+    if (!token) {
+      token = client.base.channel.approveChannelAndIssueChannelToken({ channelId: NOTE_CHANNEL_ID }).then((response) => {
+        const value = response?.channelAccessToken;
+        if (typeof value !== "string" || !value) throw new Error("NOTE_TOKEN_MISSING");
+        return value;
+      });
+      this.noteTokens.set(client, token);
+      token.catch(() => { if (this.noteTokens.get(client) === token) this.noteTokens.delete(client); });
+    }
+    return token;
+  }
+
+  /** Only the note service's own channel token goes with these requests, never the session's access token. */
+  private noteHeaders(client: Client, token: string): Record<string, string> {
+    const { base } = client;
+    return {
+      accept: "application/json",
+      "x-line-application": base.request.systemType,
+      "user-agent": base.request.userAgent,
+      "x-line-mid": base.profile?.mid ?? "",
+      "x-lal": "ja-JP",
+      "x-line-bdbtemplateversion": "v1",
+      "x-line-channeltoken": token,
+    };
+  }
+
+  async fetchPostPhotos(channel: ChannelRef, messageId: string): Promise<PostPhotos> {
+    const client = this.requireClient();
+    // LINE lists some groups as rooms; either way the note or album must belong to this very chat (checked below).
+    if (channel.kind !== "group" && channel.kind !== "room") throw new Error("POST_PHOTOS_UNSUPPORTED");
+    const note = this.noteOrigins.get(messageId);
+    const album = this.albumOrigins.get(messageId);
+    let kind: PostPhotos["kind"];
+    let text: string | undefined;
+    let photos: PostPhoto[];
+    if (note && note.chatId === channel.channelId) {
+      if (note.homeId !== channel.channelId) throw new Error("NOTE_HOME_MISMATCH");
+      ({ text, photos } = await this.groupNote(client, note.homeId, note.postId));
+      kind = "note";
+    } else if (album && album.chatId === channel.channelId) {
+      const pages: AlbumPage[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < MAX_ALBUM_PAGES; page++) {
+        const current = await this.noteRequest(client, () => client.base.moa.getPhotos({ albumId: album.albumId, chatId: album.chatId, ...(cursor ? { cursor } : {}) }), albumPage, false);
+        pages.push(current);
+        // Newest first: once a page reaches before the upload, older pages cannot hold it.
+        const oldest = Math.min(...current.photos.map((photo) => photo.addedAt));
+        cursor = current.nextCursor;
+        if (!cursor || oldest < album.createdAt - 10 * 60_000) break;
+      }
+      photos = albumUpload(pages, album, album.senderId, album.createdAt);
+      kind = "album";
+    } else {
+      throw new Error("POST_PHOTOS_UNKNOWN");
+    }
+    if (this.client !== client || this.stopped) throw new Error("SESSION_CHANGED");
+    const listed = photos.map(({ oid, width, height }, index) => {
+      const mediaId = `post-${messageId}-${index + 1}`;
+      this.postPhotoOrigins.delete(mediaId);
+      this.postPhotoOrigins.set(mediaId, { kind, chatId: channel.channelId, oid, ...(kind === "album" ? { albumId: album!.albumId } : {}) });
+      if (this.postPhotoOrigins.size > MAX_POST_PHOTO_ORIGINS) this.postPhotoOrigins.delete(this.postPhotoOrigins.keys().next().value!);
+      return { mediaId, ...(width ? { width } : {}), ...(height ? { height } : {}) };
+    });
+    return { kind, ...(text !== undefined ? { text } : {}), photos: listed };
+  }
+
+  async fetchPostPhoto(mediaId: string): Promise<MediaBytes | undefined> {
+    const origin = this.postPhotoOrigins.get(mediaId);
+    if (!origin) return undefined;
+    const client = this.requireClient();
+    let bytes: Buffer | undefined;
+    if (origin.kind === "album") {
+      const data = await client.base.moa.downloadPhoto({ chatId: origin.chatId, albumId: origin.albumId!, oid: origin.oid });
+      bytes = data.length <= this.downloadMaxBytes ? Buffer.from(data.buffer, data.byteOffset, data.byteLength) : undefined;
+    } else {
+      const token = await this.noteToken(client);
+      const response = await client.base.fetch(`${NOTE_PHOTO_URL}${encodeURIComponent(origin.oid)}`, {
+        headers: this.noteHeaders(client, token),
+        signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+        redirect: "error",
+      });
+      if (!response.ok) {
+        await discardResponse(response);
+        if (response.status === 401 || response.status === 403) this.noteTokens.delete(client);
+        return undefined;
+      }
+      bytes = await this.readMediaBytes(response, this.downloadMaxBytes);
+    }
+    const mime = bytes && bytes.length > 0 ? sniffImage(bytes) : undefined;
+    return bytes && mime ? { mime, bytes } : undefined;
   }
 
   async fetchHistory(channel: ChannelRef, limit: number, before?: string): Promise<HistoryPage> {
@@ -2234,6 +2395,8 @@ export class EvexLineProvider implements LineProvider {
     this.deliveries.clear();
     this.mediaOrigins.clear();
     this.noteOrigins.clear();
+    this.albumOrigins.clear();
+    this.postPhotoOrigins.clear();
     this.previewDecrypts.clear();
     this.stickerPackages = undefined;
     this.squareCache.clear();

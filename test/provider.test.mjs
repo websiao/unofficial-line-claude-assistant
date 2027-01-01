@@ -1917,11 +1917,31 @@ test("bot files go to LINE as named file attachments and M4A as a voice message 
   await provider.close();
 });
 
+/** LINE's note service for group notes: a channel token, then `/ext/note/nt/…/post/get.json` through base.fetch. */
+function noteService(base, answer) {
+  const requests = [];
+  let tokens = 0;
+  base.request = { endpoint: "legy.example", systemType: "DESKTOPWIN", userAgent: "ua" };
+  base.channel = { async approveChannelAndIssueChannelToken({ channelId }) { tokens++; return { channelAccessToken: `note-token-${channelId}-${tokens}` }; } };
+  base.fetch = async (url, init) => {
+    const parsed = new URL(url);
+    requests.push({ host: parsed.host, path: parsed.pathname, homeId: parsed.searchParams.get("homeId"), postId: parsed.searchParams.get("postId"), token: init.headers["x-line-channeltoken"], access: init.headers["x-line-access"] });
+    const body = await answer(parsed);
+    return body instanceof Response ? body : new Response(JSON.stringify(body));
+  };
+  return { requests, tokens: () => tokens };
+}
+
 test("a note notification lets only its own group's or community's post be read, as LINE's note API returns it", async () => {
   const COMMUNITY = `s${"q".repeat(32)}`;
   const posts = [];
   const answers = { ok: (postId) => ({ code: 0, message: "success", result: { post: { postInfo: { postId }, contents: { text: `全文-${postId}` } } } }) };
   const base = fakeBase({ square: { async getSquareChat({ squareChatMid }) { return { squareChat: { squareChatMid, squareMid: COMMUNITY } }; } } });
+  const service = noteService(base, (url) => {
+    const postId = url.searchParams.get("postId");
+    posts.push({ homeId: url.searchParams.get("homeId"), postId });
+    return postId === "broken" ? { code: 500, message: "error", result: null } : { code: 0, result: { feed: { post: { postInfo: { postId }, contents: { text: `全文-${postId}` } } } } };
+  });
   base.timeline = {
     timelineToken: "issued-earlier",
     async getPost(options) {
@@ -1949,6 +1969,8 @@ test("a note notification lets only its own group's or community's post be read,
   assert.equal(await provider.fetchNoteText(group(GROUP_A), "1001"), "全文-p1");
   assert.equal(await provider.fetchNoteText({ channelId: SQUARE, kind: "square" }, "1004"), "全文-p4");
   assert.deepEqual(posts, [{ homeId: GROUP_A, postId: "p1" }, { homeId: COMMUNITY, postId: "p4" }]);
+  assert.deepEqual(service.requests[0], { host: "legy.example", path: "/ext/note/nt/api/v57/post/get.json", homeId: GROUP_A, postId: "p1", token: "note-token-1655599932-1", access: undefined },
+    "group notes go to the note service with its own channel token, never the session's access token");
   await assert.rejects(provider.fetchNoteText(group(GROUP_B), "1002"), /NOTE_HOME_MISMATCH/, "another group's note is not readable from here");
   await assert.rejects(provider.fetchNoteText({ channelId: SQUARE, kind: "square" }, "1005"), /NOTE_HOME_MISMATCH/, "another community's note is not readable from here");
   await assert.rejects(provider.fetchNoteText(group(GROUP_B), "1001"), /NOTE_UNKNOWN/, "a notification belongs to its own chat");
@@ -1956,14 +1978,71 @@ test("a note notification lets only its own group's or community's post be read,
   assert.equal(posts.length, 2);
   assert.equal(base.timeline.timelineToken, "issued-earlier");
   await assert.rejects(provider.fetchNoteText(group(GROUP_A), "1003"), /NOTE_REFUSED/);
-  assert.equal(base.timeline.timelineToken, undefined, "a refused request makes linejs issue a fresh channel token next time");
+  assert.equal(await provider.fetchNoteText(group(GROUP_A), "1001"), "全文-p1");
+  assert.equal(service.tokens(), 2, "a refused note request makes the next one issue a fresh note token");
   await provider.close();
   await assert.rejects(provider.fetchNoteText(group(GROUP_A), "1001"), /NOT_AUTHENTICATED/);
 });
 
+test("album uploads and group notes seen here give their photos as post-… media ids, downloaded only as listed", async () => {
+  const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+  const base = fakeBase();
+  const sender = mid(2);
+  const at = 1_798_806_126_000;
+  const oid = (n) => `${String(n).repeat(32)}.12345678`;
+  const service = noteService(base, (url) => {
+    if (url.host === "obs.line-scdn.net") return new Response(url.pathname.endsWith("/not-image") ? Buffer.from("<svg>") : JPEG);
+    return { code: 0, result: { feed: { post: { postInfo: { postId: url.searchParams.get("postId") }, contents: { text: "記事本全文", media: [
+      { type: "PHOTO", serviceName: "privnote", obsNamespace: "post", objectId: "note-photo", width: 3, height: 4 },
+      { type: "PHOTO", serviceName: "privnote", obsNamespace: "post", objectId: "not-image" },
+    ] } } } } };
+  });
+  const moa = [];
+  base.moa = {
+    async getPhotos(options) {
+      moa.push(["list", options]);
+      const photo = (n, by, time) => ({ obsResourceId: { svc: "album", sid: "a", oid: oid(n) }, resourceType: "IMAGE", createUserMid: by, createTime: time });
+      return { code: 0, result: { hasMore: false, photos: [photo(1, sender, at), photo(2, sender, at - 86_400_000), photo(3, mid(3), at)] } };
+    },
+    async downloadPhoto(options) { moa.push(["get", options]); return new Uint8Array(JPEG); },
+  };
+  const { provider, emit } = await activeProvider(base);
+  emit("message", talk("2001", GROUP_A, sender, undefined, { contentType: 16, createdTime: String(at), contentMetadata: {
+    serviceType: "AB", postEndUrl: `line://group/home/albums/album?albumId=42&homeId=${GROUP_A}`, previewMedias: "[]",
+  } }));
+  emit("message", talk("2002", GROUP_A, sender, undefined, { contentType: 16, contentMetadata: {
+    serviceType: "GB", postEndUrl: `https://line.me/R/group/home/posts/post?homeId=${GROUP_A}&postId=p9`,
+  } }));
+  emit("message", talk("2003", GROUP_B, sender, undefined, { contentType: 16, createdTime: String(at), contentMetadata: {
+    serviceType: "AB", postEndUrl: `line://group/home/albums/album?albumId=42&homeId=${GROUP_A}`,
+  } }));
+  await settle();
+  const group = (channelId, kind = "group") => ({ channelId, kind });
+
+  assert.deepEqual(await provider.fetchPostPhotos(group(GROUP_A), "2001"), { kind: "album", photos: [{ mediaId: "post-2001-1" }] }, "only the sender's photos added around the notification");
+  assert.deepEqual(moa[0], ["list", { albumId: "42", chatId: GROUP_A }]);
+  assert.deepEqual((await provider.fetchPostPhoto("post-2001-1")).mime, "image/jpeg");
+  assert.deepEqual(moa[1], ["get", { chatId: GROUP_A, albumId: "42", oid: oid(1) }]);
+
+  assert.deepEqual(await provider.fetchPostPhotos(group(GROUP_A, "room"), "2002"), {
+    kind: "note", text: "記事本全文", photos: [{ mediaId: "post-2002-1", width: 3, height: 4 }, { mediaId: "post-2002-2" }],
+  }, "LINE lists some groups as rooms");
+  assert.equal((await provider.fetchPostPhoto("post-2002-1")).bytes.length, JPEG.length);
+  assert.equal(await provider.fetchPostPhoto("post-2002-2"), undefined, "anything but an image is refused");
+  const download = service.requests.find((request) => request.host === "obs.line-scdn.net");
+  assert.deepEqual([download.path, download.access, download.token.startsWith("note-token-")], ["/r/privnote/post/note-photo", undefined, true]);
+
+  await assert.rejects(provider.fetchPostPhotos(group(GROUP_B), "2003"), /POST_PHOTOS_UNKNOWN/, "an album of another group is not read from here");
+  await assert.rejects(provider.fetchPostPhotos(group(GROUP_B), "2001"), /POST_PHOTOS_UNKNOWN/, "a notification belongs to its own chat");
+  await assert.rejects(provider.fetchPostPhotos({ channelId: SQUARE, kind: "square" }, "2001"), /POST_PHOTOS_UNSUPPORTED/);
+  assert.equal(await provider.fetchPostPhoto("post-9-1"), undefined, "only listed photos can be downloaded");
+  await provider.close();
+  assert.equal(await provider.fetchPostPhoto("post-2001-1"), undefined, "closing forgets the listed photos");
+});
+
 test("a note that LINE does not answer in time fails instead of hanging", async (t) => {
   const base = fakeBase();
-  base.timeline = { getPost: () => Promise.withResolvers().promise };
+  noteService(base, () => Promise.withResolvers().promise);
   const { provider, emit } = await activeProvider(base);
   emit("message", talk("1101", GROUP_A, mid(2), undefined, {
     contentType: "POSTNOTIFICATION", contentMetadata: { serviceType: "GB", postEndUrl: `line://group/home/posts/post?homeId=${GROUP_A}&postId=p1` },
