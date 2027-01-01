@@ -12,6 +12,9 @@
 //                                                     發送：聊天室、回覆對象與全文必須和產生確認碼的預覽完全相同，否則拒絕。
 //                                                     草稿檔內容原樣送出（只去掉結尾一個換行），不經命令列，shell 不會展開草稿內容
 //   node scripts/agent.mjs media <mediaId> <存檔路徑>     下載收到的照片／影片／檔案（history 的 mediaId），只能存到暫存資料夾
+//   node scripts/agent.mjs photos <chatId> <messageId> <存檔資料夾>
+//                                                     群組相簿或記事本通知（history 的 type: POSTNOTIFICATION）裡的照片，存成
+//                                                     photo1.jpg…（只能存到暫存資料夾）；記事本另外印出全文
 //   node scripts/agent.mjs batch --file <名單檔> --preview  同一範本多個聊天室：編號預覽與確認碼；不送出
 //   node scripts/agent.mjs batch --confirm <確認碼> [--only 1-15] [--skip 7]  送出使用者指定的編號，每則間隔 10～20 秒
 //   node scripts/agent.mjs watch [--important]         持續輸出別人傳來的新訊息，一則一行；--important 只輸出私訊、@ 自己與 @全體
@@ -19,7 +22,7 @@
 //   node scripts/agent.mjs login <qr.png>              QR 登入：把 QR code 存成圖片（給手機掃），有 PIN 時印出，登入完成後結束
 //
 // 輸出是一行一筆的 JSON，方便程式處理；錯誤印在標準錯誤，結束碼非 0。
-import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, chmodSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, chmodSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -370,9 +373,39 @@ async function recentMessages(conn, chatId, limit, { stop, timeout = 60_000 } = 
   return messages.slice(-limit);
 }
 
+/** Files this script downloads go only under the temp folder; `folder` means the path itself must be a folder there. */
+function inTempFolder(path, folder = false) {
+  const temps = [...new Set(["/tmp", tmpdir()].map((dir) => { try { return realpathSync(dir); } catch { return dir; } }))];
+  let real;
+  try { real = realpathSync(path); } catch (error) { fail(`存檔資料夾不存在：${error.message}`); }
+  if (folder && !statSync(real).isDirectory()) fail(`${path} 不是資料夾。`);
+  if (!temps.some((dir) => real === dir || real.startsWith(dir + sep))) fail(`存檔路徑要在暫存資料夾（${temps.join("、")}）底下。`);
+}
+
+/** One /media/ item through the service (browser cookie, same checks as the page), written privately to `target`. */
+async function downloadMedia(mediaId, target) {
+  const connectHost = WILDCARD[config.server.host] ?? config.server.host;
+  const hostHeader = config.server.host in WILDCARD ? `localhost:${config.server.port}` : authority(config.server.host, config.server.port);
+  const cookie = await fetchCookie(connectHost, hostHeader, config.server.port);
+  const { status, mime, bytes } = await new Promise((done, reject) => {
+    const req = request({ host: connectHost, port: config.server.port, path: `/media/${mediaId}`, headers: { Host: hostHeader, Cookie: cookie }, timeout: 60_000 }, (response) => {
+      const chunks = [];
+      let size = 0;
+      response.on("data", (chunk) => { size += chunk.length; if (size > MEDIA_MAX_BYTES) req.destroy(new Error("檔案太大")); else chunks.push(chunk); });
+      response.on("end", () => done({ status: response.statusCode, mime: response.headers["content-type"], bytes: Buffer.concat(chunks) }));
+    });
+    req.on("timeout", () => req.destroy(new Error("timeout")));
+    req.on("error", reject);
+    req.end();
+  }).catch((error) => fail(`下載失敗：${error.message}`));
+  if (status !== 200) throw new Error(`下載失敗（HTTP ${status}）：訊息可能太舊或已收回；先用 history 讀到這則再試。`);
+  writeFileSync(target, bytes, { mode: 0o600, flag: "wx" });
+  return { mime, bytes };
+}
+
 const [command, ...args] = process.argv.slice(2);
-if (!["chats", "history", "members", "media", "send", "batch", "watch", "status", "login"].includes(command)) {
-  console.error("用法：node scripts/agent.mjs chats [關鍵字] | history <chatId> [筆數] | members <chatId> [關鍵字] | send <chatId> --file <草稿檔> [--reply <messageId>] [--mention <成員 id>] (--preview | --confirm <確認碼>) | batch --file <名單檔> --preview | batch --confirm <確認碼> [--only 1-15] [--skip 7] | watch [--important] | status | login <qr.png>");
+if (!["chats", "history", "members", "media", "photos", "send", "batch", "watch", "status", "login"].includes(command)) {
+  console.error("用法：node scripts/agent.mjs chats [關鍵字] | history <chatId> [筆數] | members <chatId> [關鍵字] | media <mediaId> <存檔路徑> | photos <chatId> <messageId> <存檔資料夾> | send <chatId> --file <草稿檔> [--reply <messageId>] [--mention <成員 id>] (--preview | --confirm <確認碼>) | batch --file <名單檔> --preview | batch --confirm <確認碼> [--only 1-15] [--skip 7] | watch [--important] | status | login <qr.png>");
   process.exit(2);
 }
 
@@ -460,27 +493,43 @@ try {
     const [mediaId, out, ...extra] = args;
     if (!mediaId || !out || extra.length || !/^(msg|file)-[A-Za-z0-9_-]{1,200}$/.test(mediaId)) fail("用法：media <mediaId（history 輸出的 msg-… 或 file-…）> <存檔路徑>");
     const target = resolve(argPath(out));
-    const temps = [...new Set(["/tmp", tmpdir()].map((dir) => { try { return realpathSync(dir); } catch { return dir; } }))];
-    let parent;
-    try { parent = realpathSync(dirname(target)); } catch (error) { fail(`存檔資料夾不存在：${error.message}`); }
-    if (!temps.some((dir) => parent === dir || parent.startsWith(dir + sep))) fail(`存檔路徑要在暫存資料夾（${temps.join("、")}）底下。`);
-    const connectHost = WILDCARD[config.server.host] ?? config.server.host;
-    const hostHeader = config.server.host in WILDCARD ? `localhost:${config.server.port}` : authority(config.server.host, config.server.port);
-    const cookie = await fetchCookie(connectHost, hostHeader, config.server.port);
-    const { status, mime, bytes } = await new Promise((done, reject) => {
-      const req = request({ host: connectHost, port: config.server.port, path: `/media/${mediaId}`, headers: { Host: hostHeader, Cookie: cookie }, timeout: 60_000 }, (response) => {
-        const chunks = [];
-        let size = 0;
-        response.on("data", (chunk) => { size += chunk.length; if (size > MEDIA_MAX_BYTES) req.destroy(new Error("檔案太大")); else chunks.push(chunk); });
-        response.on("end", () => done({ status: response.statusCode, mime: response.headers["content-type"], bytes: Buffer.concat(chunks) }));
-      });
-      req.on("timeout", () => req.destroy(new Error("timeout")));
-      req.on("error", reject);
-      req.end();
-    }).catch((error) => fail(`下載失敗：${error.message}`));
-    if (status !== 200) fail(`下載失敗（HTTP ${status}）：訊息可能太舊或已收回；先用 history 讀到這則再試。`);
-    try { writeFileSync(target, bytes, { mode: 0o600, flag: "wx" }); } catch (error) { fail(`無法寫入 ${target}：${error.message}`); }
+    inTempFolder(dirname(target));
+    let mime, bytes;
+    try { ({ mime, bytes } = await downloadMedia(mediaId, target)); } catch (error) { fail(error.code ? `無法寫入 ${target}：${error.message}` : error.message); }
     console.log(JSON.stringify({ saved: target, mime, bytes: bytes.length }));
+  } else if (command === "photos") {
+    // The photos behind an album or note notification in a group, saved privately under the temp folder.
+    const [chatId, messageId, out, ...extra] = args;
+    if (!chatId || !messageId || !out || extra.length || !/^\d{1,24}$/.test(messageId)) fail("用法：photos <chatId> <messageId（history 裡 type 為 POSTNOTIFICATION 的那則）> <存檔資料夾>");
+    const folder = resolve(argPath(out));
+    inTempFolder(folder, true);
+    requireChat(state, chatId);
+    // The service only answers for notifications it has shown: read back to the message first.
+    const isTarget = (message) => message.messageId === messageId;
+    const found = (await recentMessages(connection, chatId, MAX_HISTORY, { stop: (page) => page.some(isTarget) })).find(isTarget);
+    if (!found) fail(`這則訊息不在這個聊天室最近 ${MAX_HISTORY} 則裡。`);
+    if (found.contentType !== "POSTNOTIFICATION") fail("這則不是相簿或記事本通知（history 的 type 要是 POSTNOTIFICATION）。");
+    const id = requestId();
+    const waiting = connection.until(Object.assign((frame) => frame.type === "post:photos" && frame.requestId === id, { requestId: id }), 90_000);
+    connection.send({ type: "post:photos:get", requestId: id, chatId, messageId });
+    let post;
+    try { post = await waiting; } catch (error) { fail(error.code === "POST_PHOTOS_UNSUPPORTED" ? "這則不是群組的相簿或記事本通知（或是分享的 VOOM 貼文），沒有可下載的照片。" : `讀不到照片：${error.message}`); }
+    let saved = 0;
+    for (const [index, photo] of post.photos.entries()) {
+      const n = index + 1;
+      try {
+        const temp = join(folder, `photo${n}.part`);
+        const { mime, bytes } = await downloadMedia(photo.mediaId, temp);
+        const file = join(folder, `photo${n}${mime === "image/png" ? ".png" : mime === "image/gif" ? ".gif" : ".jpg"}`);
+        try { lstatSync(file); unlinkSync(temp); throw new Error(`${file} 已經存在`); } catch (error) { if (error.code !== "ENOENT") throw error; }
+        renameSync(temp, file);
+        saved++;
+        console.log(JSON.stringify({ n, saved: file, mime, bytes: bytes.length, ...(photo.width ? { width: photo.width, height: photo.height } : {}) }));
+      } catch (error) {
+        console.log(JSON.stringify({ n, saved: false, error: error.message }));
+      }
+    }
+    console.log(JSON.stringify({ done: true, chatId, chat: nameOf(state, chatId), messageId, from: found.senderName, at: new Date(found.createdAt).toISOString(), kind: post.kind, photos: post.photos.length, saved, ...(post.text !== undefined ? { text: post.text } : {}) }));
   } else if (command === "send") {
     const { options, positional } = parseOptions(args, ["--file", "--reply", "--mention", "--confirm"], ["--preview"]);
     const [chatId, ...extra] = positional;

@@ -11,6 +11,7 @@
 | `history <chatId> [筆數]` | 讀最近訊息（預設 20、最多 1000），舊到新。LINE 只留得到約兩週內的訊息，實際可能比要求的少 |
 | `members <chatId> [關鍵字]` | 群組現在的所有成員（不只發過言的人）：`userId` 與 LINE 顯示的名稱 `name`，給 `send --mention` 用；只限群組 |
 | `media <mediaId> <存檔路徑>` | 下載收到的照片／影片／檔案（`history` 輸出的 `mediaId`），只能存到 `/tmp`（權限 600）；內容不進 repo |
+| `photos <chatId> <messageId> <存檔資料夾>` | 群組相簿或記事本通知（`history` 的 `type` 為 `POSTNOTIFICATION`）裡的照片，存成 `photo1.jpg`…（只能存到 `/tmp`，權限 600）；記事本另外在最後一行印出全文 `text`。相簿只取這次通知新增的照片；分享的 VOOM 貼文與社群記事本不支援。內容不進 repo |
 | `send <chatId> --file <草稿檔> [--reply <messageId>] [--mention <成員 id>] --preview` | 發送前的預覽：聊天室、`kind`、被回覆的訊息、tag 對象 `mention`、草稿全文與確認碼 `confirm`；不送出。`--mention` 要 tag 的人可以是最近 100 則的發言者（`history` 的 `senderId`），或群組成員名單裡的任何人（`members` 的 `userId`，沒發過言也可以），草稿裡要有「@」加他在 LINE 顯示的名稱 |
 | `send <chatId> --file <草稿檔> [--reply <messageId>] [--mention <成員 id>] --confirm <confirm>` | 送出；聊天室、回覆對象、tag 對象與全文必須和預覽一模一樣，否則拒絕。輸出 `sent` 與實際送出的 `text` |
 | `batch --file <名單檔> --preview` | 群發預覽（最多 20 個聊天室）：名單檔是 JSON `{"template","tag","skipPrefix","targets":[{"chatId","full","given","title"}]}`，範本可用 `{名字}`、`{全名}`、`{職稱}`；`tag: true` 時自動找最近發言、顯示名稱不以 `skipPrefix`（使用者自己團隊的前綴）開頭的成員 tag，找不到時標 `tagNote` 並不 tag。逐則輸出編號 `n`、`chat`、`mention`／`tagNote`、`text`，最後一行是確認碼；不送出 |
