@@ -6,7 +6,9 @@
 // successful run (at least N days, default 2; at most 14, about as far back as LINE keeps history for this device),
 // plus every chat the background capture recorded in that time. Messages come from `agent.mjs history` merged with
 // the capture ($CAPTURE_DIR/<chatId>.jsonl), so reviews pushed out of LINE's short history are still found; photos
-// the capture already saved are used as they are. Prints one JSON line per new post, then a summary line.
+// the capture already saved are used as they are. Group notes (記事本) count as text posts with their own photos, and
+// album uploads (相簿) as photos sent at the time of the notification: both through `agent.mjs photos`, fetched once
+// per notification into $ARCHIVE_DIR/posts/<messageId>/. Prints one JSON line per new post, then a summary line.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -42,6 +44,40 @@ let found = 0;
 const deadFile = path.join(HOME, "deadlines.json");
 const deadlines = readJson(deadFile, {});
 const started = Date.now();
+
+// A note or album notification from someone outside the team, in the scan window: its text and photos, cached.
+function postOf(chatId, m) {
+  const dir = path.join(STORE, "posts", m.messageId);
+  const file = path.join(dir, "post.json");
+  if (fs.existsSync(file)) return readJson(file, null);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let out;
+  try { out = lines(agent("photos", chatId, m.messageId, dir)); } catch (error) {
+    // Not an album or note (a shared VOOM post, say): remember that, so it is not asked again.
+    if (/不是群組的相簿或記事本/.test(String(error.stderr ?? ""))) { writeJson(file, { none: true }); return { none: true }; }
+    return null;
+  }
+  const end = out.find((l) => l.done);
+  if (!end || end.saved < end.photos) return null; // try again next run
+  const post = { kind: end.kind, text: end.text, files: out.filter((l) => l.saved && l.n).map((l) => path.basename(l.saved)) };
+  writeJson(file, post);
+  return post;
+}
+
+function expandPosts(chatId, msgs) {
+  const out = [];
+  for (const m of msgs) {
+    if (m.type !== "POSTNOTIFICATION" || tools.isTeam(m.from) || Date.parse(m.at) < since || done.has(m.messageId)) { out.push(m); continue; }
+    const post = postOf(chatId, m);
+    if (!post || post.none) { out.push(m); continue; }
+    const dir = path.join(STORE, "posts", m.messageId);
+    const photos = post.files.map((f, i) => ({ messageId: `${m.messageId}-${i + 1}`, senderId: m.senderId, from: m.from, at: m.at, type: "IMAGE", mediaId: `post-${m.messageId}-${i + 1}`, localFile: path.join(dir, f) }));
+    if (post.kind === "note" && post.text) out.push({ ...m, type: undefined, text: post.text, notePhotos: photos });
+    else out.push(...photos);
+  }
+  return out;
+}
 const failedChats = [];
 for (const chatId of chatIds) {
   let msgs;
@@ -52,6 +88,7 @@ for (const chatId of chatIds) {
     msgs = [...msgs, ...lines(fs.readFileSync(capFile, "utf8")).filter((m) => m.messageId && !seen.has(m.messageId) && seen.add(m.messageId))]
       .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   }
+  msgs = expandPosts(chatId, msgs);
   for (const x of msgs) {
     const d = tools.isTeam(x.from) && deadlineOf(x.text);
     if (d && !(deadlines[d[0]]?.[1] >= x.at)) deadlines[d[0]] = [d[1], x.at];
@@ -62,10 +99,11 @@ for (const chatId of chatIds) {
     const meta = { name, from: m.from, chat: m.chat, at: m.at, product, sure, suspect, rating, text: m.text, photos: [] };
     for (const [i, p] of photos.entries()) {
       const dest = path.join(dir, `photo${i + 1}`);
-      const cached = fs.existsSync(path.join(CAPTURE, "media")) && fs.readdirSync(path.join(CAPTURE, "media")).find((f) => f.startsWith(`${p.mediaId}.`));
+      const cached = !p.localFile && fs.existsSync(path.join(CAPTURE, "media")) && fs.readdirSync(path.join(CAPTURE, "media")).find((f) => f.startsWith(`${p.mediaId}.`));
       try {
         let ext;
-        if (cached) { ext = path.extname(cached); fs.copyFileSync(path.join(CAPTURE, "media", cached), dest + ext); }
+        if (p.localFile) { ext = path.extname(p.localFile); fs.copyFileSync(p.localFile, dest + ext); }
+        else if (cached) { ext = path.extname(cached); fs.copyFileSync(path.join(CAPTURE, "media", cached), dest + ext); }
         else {
           const r = JSON.parse(agent("media", p.mediaId, dest));
           ext = (r.mime || "").includes("png") ? ".png" : (r.mime || "").includes("mp4") ? ".mp4" : ".jpg";

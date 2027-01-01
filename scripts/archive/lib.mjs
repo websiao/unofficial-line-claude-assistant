@@ -133,7 +133,8 @@ export function reviewTools(cfg, list = {}, names = []) {
       const rating = ratingOf(m.text) || ratingNear(m, msgs);
       if (INVITE.test(m.text)) continue; // a forwarded invitation or a sign-up, not a review
       if (!REVIEW.test(m.text) && !onRoster && !rating) continue;
-      const photos = photosOf(m, msgs);
+      // A note carries its own photos; album uploads are photo messages like any other.
+      const photos = m.notePhotos?.length ? m.notePhotos : photosOf(m, msgs);
       if (!photos.length && !onRoster) continue; // text alone is a question, a quoted invitation or a repeat
       const { product, sure } = classify(m.text, msgs, m.at, name);
       out.push({ m, name, photos, rating, product, sure, suspect: suspect(m.text, name) });

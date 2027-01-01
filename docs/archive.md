@@ -11,7 +11,9 @@
 
 轉貼的報名邀請（「新品報名」「想報名」「總幹事又來」等）不算心得。產品判斷：心得內容和這個人報名的產品名比對，用字最接近、且沒有並列的那個；比不出來才看團隊在群組裡的【…】公告，只靠「最近寄出／錄取」推測的標成猜測。
 
-程式只讀 LINE（`agent.mjs chats／history／media／watch`），不發訊息；上傳由 Claude 用 Google Drive／Sheets 連接器做。
+貼在群組記事本的心得（整篇連照片）和傳到群組相簿的照片也算：記事本當成一篇有自己照片的心得，相簿這次新增的照片當成通知那時傳的照片，跟附近的心得配對。每則通知只抓一次，存在 `/tmp/line-archive/posts/<messageId>/`。
+
+程式只讀 LINE（`agent.mjs chats／history／media／photos／watch`），不發訊息；上傳由 Claude 用 Google Drive／Sheets 連接器做。
 
 ## 設定（不進 repo）
 
